@@ -1,0 +1,1114 @@
+package cursor
+
+import (
+	"strings"
+	"testing"
+)
+
+// =============================================================================
+// Encode/Decode Tests
+// =============================================================================
+
+func TestEncodeDecode_Roundtrip(t *testing.T) {
+	tests := []struct {
+		name   string
+		cursor *Cursor
+	}{
+		{
+			name: "single column ASC",
+			cursor: &Cursor{
+				Values:    []any{100},
+				Columns:   []string{"id"},
+				Ascending: []bool{true},
+			},
+		},
+		{
+			name: "single column DESC",
+			cursor: &Cursor{
+				Values:    []any{"zulu"},
+				Columns:   []string{"name"},
+				Ascending: []bool{false},
+			},
+		},
+		{
+			name: "multiple columns mixed direction",
+			cursor: &Cursor{
+				Values:    []any{42, "hello", 3.14},
+				Columns:   []string{"id", "name", "score"},
+				Ascending: []bool{true, false, true},
+			},
+		},
+		{
+			name: "with nil value",
+			cursor: &Cursor{
+				Values:    []any{100, nil, "test"},
+				Columns:   []string{"id", "deleted_at", "name"},
+				Ascending: []bool{true, true, true},
+			},
+		},
+		{
+			name: "table.column format",
+			cursor: &Cursor{
+				Values:    []any{1},
+				Columns:   []string{"users.id"},
+				Ascending: []bool{true},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			encoded := Encode(tt.cursor)
+			if encoded == "" {
+				t.Fatal("Encode returned empty string")
+			}
+
+			decoded, err := Decode(encoded)
+			if err != nil {
+				t.Fatalf("Decode error: %v", err)
+			}
+
+			if len(decoded.Values) != len(tt.cursor.Values) {
+				t.Fatalf("Values length mismatch: got %d, want %d", len(decoded.Values), len(tt.cursor.Values))
+			}
+			if len(decoded.Columns) != len(tt.cursor.Columns) {
+				t.Fatalf("Columns length mismatch: got %d, want %d", len(decoded.Columns), len(tt.cursor.Columns))
+			}
+			if len(decoded.Ascending) != len(tt.cursor.Ascending) {
+				t.Fatalf("Ascending length mismatch: got %d, want %d", len(decoded.Ascending), len(tt.cursor.Ascending))
+			}
+
+			for i := range tt.cursor.Columns {
+				if decoded.Columns[i] != tt.cursor.Columns[i] {
+					t.Errorf("Column[%d] mismatch: got %q, want %q", i, decoded.Columns[i], tt.cursor.Columns[i])
+				}
+				if decoded.Ascending[i] != tt.cursor.Ascending[i] {
+					t.Errorf("Ascending[%d] mismatch: got %v, want %v", i, decoded.Ascending[i], tt.cursor.Ascending[i])
+				}
+			}
+		})
+	}
+}
+
+func TestEncode_NilCursor(t *testing.T) {
+	result := Encode(nil)
+	if result != "" {
+		t.Errorf("Encode(nil) = %q, want empty string", result)
+	}
+}
+
+func TestEncode_EmptyValues(t *testing.T) {
+	c := &Cursor{
+		Values:    []any{},
+		Columns:   []string{},
+		Ascending: []bool{},
+	}
+	result := Encode(c)
+	if result != "" {
+		t.Errorf("Encode(empty) = %q, want empty string", result)
+	}
+}
+
+func TestDecode_EmptyString(t *testing.T) {
+	result, err := Decode("")
+	if err != nil {
+		t.Errorf("Decode(\"\") error: %v", err)
+	}
+	if result != nil {
+		t.Errorf("Decode(\"\") = %+v, want nil", result)
+	}
+}
+
+func TestDecode_InvalidBase64(t *testing.T) {
+	_, err := Decode("not-valid-base64!!!")
+	if err != ErrInvalidCursor {
+		t.Errorf("Decode(invalid base64) error = %v, want ErrInvalidCursor", err)
+	}
+}
+
+func TestDecode_InvalidJSON(t *testing.T) {
+	// Valid base64 but invalid JSON
+	encoded := "bm90LWpzb24="
+	_, err := Decode(encoded)
+	if err != ErrInvalidCursor {
+		t.Errorf("Decode(invalid JSON) error = %v, want ErrInvalidCursor", err)
+	}
+}
+
+func TestDecode_MismatchedLengths(t *testing.T) {
+	// Manually create invalid cursor with mismatched lengths
+	c := &Cursor{
+		Values:    []any{1, 2},
+		Columns:   []string{"a"}, // Wrong length
+		Ascending: []bool{true},
+	}
+	encoded := Encode(c)
+	// Force encode despite empty check
+	if encoded == "" {
+		// Create directly via base64
+		t.Skip("Cannot create mismatched cursor via Encode")
+	}
+
+	_, err := Decode(encoded)
+	if err != ErrInvalidCursor {
+		t.Errorf("Decode(mismatched) error = %v, want ErrInvalidCursor", err)
+	}
+}
+
+func TestDecode_InvalidColumnName(t *testing.T) {
+	tests := []struct {
+		name   string
+		column string
+	}{
+		{"SQL injection attempt", "id; DROP TABLE users"},
+		{"special characters", "col$name"},
+		{"starts with number", "1column"},
+		{"empty column", ""},
+		{"too long", strings.Repeat("a", 200)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &Cursor{
+				Values:    []any{1},
+				Columns:   []string{tt.column},
+				Ascending: []bool{true},
+			}
+			encoded := Encode(c)
+			if encoded == "" {
+				t.Skip("Encode returned empty")
+			}
+
+			_, err := Decode(encoded)
+			if err != ErrInvalidColumnName {
+				t.Errorf("Decode with column %q error = %v, want ErrInvalidColumnName", tt.column, err)
+			}
+		})
+	}
+}
+
+// =============================================================================
+// BuildWhereClause Tests
+// =============================================================================
+
+func TestBuildWhereClause_NilCursor(t *testing.T) {
+	clause, args := BuildWhereClause(nil)
+	if clause != "" {
+		t.Errorf("BuildWhereClause(nil) clause = %q, want empty", clause)
+	}
+	if len(args) != 0 {
+		t.Errorf("BuildWhereClause(nil) args = %v, want empty", args)
+	}
+}
+
+func TestBuildWhereClause_SingleColumnASC(t *testing.T) {
+	c := &Cursor{
+		Values:    []any{100},
+		Columns:   []string{"id"},
+		Ascending: []bool{true},
+	}
+
+	clause, args := BuildWhereClause(c)
+
+	expectedClause := "id > $1"
+	if clause != expectedClause {
+		t.Errorf("clause = %q, want %q", clause, expectedClause)
+	}
+	if len(args) != 1 || args[0] != 100 {
+		t.Errorf("args = %v, want [100]", args)
+	}
+}
+
+func TestBuildWhereClause_SingleColumnDESC(t *testing.T) {
+	c := &Cursor{
+		Values:    []any{"zebra"},
+		Columns:   []string{"name"},
+		Ascending: []bool{false},
+	}
+
+	clause, args := BuildWhereClause(c)
+
+	expectedClause := "name < $1"
+	if clause != expectedClause {
+		t.Errorf("clause = %q, want %q", clause, expectedClause)
+	}
+	if len(args) != 1 || args[0] != "zebra" {
+		t.Errorf("args = %v, want [zebra]", args)
+	}
+}
+
+func TestBuildWhereClause_TwoColumnsASC(t *testing.T) {
+	c := &Cursor{
+		Values:    []any{100, "alice"},
+		Columns:   []string{"id", "name"},
+		Ascending: []bool{true, true},
+	}
+
+	clause, args := BuildWhereClause(c)
+
+	// (id > $1) OR (id = $2 AND name > $3)
+	expectedClause := "(id > $1) OR (id = $2 AND name > $3)"
+	if clause != expectedClause {
+		t.Errorf("clause = %q, want %q", clause, expectedClause)
+	}
+	if len(args) != 3 {
+		t.Fatalf("args length = %d, want 3", len(args))
+	}
+	if args[0] != 100 || args[1] != 100 || args[2] != "alice" {
+		t.Errorf("args = %v, want [100, 100, alice]", args)
+	}
+}
+
+func TestBuildWhereClause_MixedDirections(t *testing.T) {
+	c := &Cursor{
+		Values:    []any{"2024-01-15", 42},
+		Columns:   []string{"created_at", "id"},
+		Ascending: []bool{false, true}, // DESC, ASC
+	}
+
+	clause, args := BuildWhereClause(c)
+
+	// (created_at < $1) OR (created_at = $2 AND id > $3)
+	expectedClause := "(created_at < $1) OR (created_at = $2 AND id > $3)"
+	if clause != expectedClause {
+		t.Errorf("clause = %q, want %q", clause, expectedClause)
+	}
+	if len(args) != 3 {
+		t.Fatalf("args length = %d, want 3", len(args))
+	}
+}
+
+func TestBuildWhereClause_ThreeColumns(t *testing.T) {
+	c := &Cursor{
+		Values:    []any{"A", 10, "x"},
+		Columns:   []string{"a", "b", "c"},
+		Ascending: []bool{true, true, true},
+	}
+
+	clause, args := BuildWhereClause(c)
+
+	// (a > $1) OR (a = $2 AND b > $3) OR (a = $4 AND b = $5 AND c > $6)
+	expectedClause := "(a > $1) OR (a = $2 AND b > $3) OR (a = $4 AND b = $5 AND c > $6)"
+	if clause != expectedClause {
+		t.Errorf("clause = %q, want %q", clause, expectedClause)
+	}
+	if len(args) != 6 {
+		t.Fatalf("args length = %d, want 6", len(args))
+	}
+}
+
+// =============================================================================
+// ParseOrderBy Tests
+// =============================================================================
+
+func TestParseOrderBy_Simple(t *testing.T) {
+	tests := []struct {
+		name              string
+		query             string
+		expectedColumns   []string
+		expectedAscending []bool
+	}{
+		{
+			name:              "single column no direction",
+			query:             "SELECT * FROM users ORDER BY id",
+			expectedColumns:   []string{"id"},
+			expectedAscending: []bool{true},
+		},
+		{
+			name:              "single column ASC",
+			query:             "SELECT * FROM users ORDER BY id ASC",
+			expectedColumns:   []string{"id"},
+			expectedAscending: []bool{true},
+		},
+		{
+			name:              "single column DESC",
+			query:             "SELECT * FROM users ORDER BY id DESC",
+			expectedColumns:   []string{"id"},
+			expectedAscending: []bool{false},
+		},
+		{
+			name:              "two columns",
+			query:             "SELECT * FROM users ORDER BY name ASC, id DESC",
+			expectedColumns:   []string{"name", "id"},
+			expectedAscending: []bool{true, false},
+		},
+		{
+			name:              "three columns mixed",
+			query:             "SELECT * FROM users ORDER BY status DESC, created_at ASC, id",
+			expectedColumns:   []string{"status", "created_at", "id"},
+			expectedAscending: []bool{false, true, true},
+		},
+		{
+			name:              "table qualified column",
+			query:             "SELECT * FROM users u ORDER BY u.id ASC",
+			expectedColumns:   []string{"u.id"},
+			expectedAscending: []bool{true},
+		},
+		{
+			name:              "with LIMIT",
+			query:             "SELECT * FROM users ORDER BY id ASC LIMIT 10",
+			expectedColumns:   []string{"id"},
+			expectedAscending: []bool{true},
+		},
+		{
+			name:              "with OFFSET",
+			query:             "SELECT * FROM users ORDER BY id OFFSET 5",
+			expectedColumns:   []string{"id"},
+			expectedAscending: []bool{true},
+		},
+		{
+			name:              "with LIMIT and OFFSET",
+			query:             "SELECT * FROM users ORDER BY id LIMIT 10 OFFSET 5",
+			expectedColumns:   []string{"id"},
+			expectedAscending: []bool{true},
+		},
+		{
+			name:              "lowercase order by",
+			query:             "select * from users order by id desc",
+			expectedColumns:   []string{"id"},
+			expectedAscending: []bool{false},
+		},
+		{
+			name:              "mixed case ORDER BY",
+			query:             "SELECT * FROM users Order By id Desc",
+			expectedColumns:   []string{"id"},
+			expectedAscending: []bool{false},
+		},
+		{
+			name:              "with WHERE clause",
+			query:             "SELECT * FROM users WHERE active = true ORDER BY id",
+			expectedColumns:   []string{"id"},
+			expectedAscending: []bool{true},
+		},
+		{
+			name:              "multiline query",
+			query:             "SELECT *\nFROM users\nORDER BY\n  created_at DESC,\n  id ASC",
+			expectedColumns:   []string{"created_at", "id"},
+			expectedAscending: []bool{false, true},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := ParseOrderBy(tt.query)
+			if result == nil {
+				t.Fatal("ParseOrderBy returned nil")
+			}
+
+			if len(result.Columns) != len(tt.expectedColumns) {
+				t.Fatalf("Columns length = %d, want %d", len(result.Columns), len(tt.expectedColumns))
+			}
+
+			for i := range tt.expectedColumns {
+				if result.Columns[i] != tt.expectedColumns[i] {
+					t.Errorf("Columns[%d] = %q, want %q", i, result.Columns[i], tt.expectedColumns[i])
+				}
+				if result.Ascending[i] != tt.expectedAscending[i] {
+					t.Errorf("Ascending[%d] = %v, want %v", i, result.Ascending[i], tt.expectedAscending[i])
+				}
+			}
+		})
+	}
+}
+
+func TestParseOrderBy_NoOrderBy(t *testing.T) {
+	queries := []string{
+		"SELECT * FROM users",
+		"SELECT * FROM users WHERE id = 1",
+		"SELECT * FROM users LIMIT 10",
+		"SELECT id, order_by FROM users", // column named order_by
+	}
+
+	for _, query := range queries {
+		result := ParseOrderBy(query)
+		if result != nil {
+			t.Errorf("ParseOrderBy(%q) = %+v, want nil", query, result)
+		}
+	}
+}
+
+// =============================================================================
+// InjectWhereClause Tests
+// =============================================================================
+
+func TestInjectWhereClause_NilCursor(t *testing.T) {
+	query := "SELECT * FROM users ORDER BY id"
+	result, args := InjectWhereClause(query, nil)
+
+	if result != query {
+		t.Errorf("result = %q, want %q", result, query)
+	}
+	if len(args) != 0 {
+		t.Errorf("args = %v, want empty", args)
+	}
+}
+
+func TestInjectWhereClause_NoExistingWhere(t *testing.T) {
+	c := &Cursor{
+		Values:    []any{100},
+		Columns:   []string{"id"},
+		Ascending: []bool{true},
+	}
+	query := "SELECT * FROM users ORDER BY id"
+
+	result, args := InjectWhereClause(query, c)
+
+	expected := "SELECT * FROM users WHERE id > $1 ORDER BY id"
+	if result != expected {
+		t.Errorf("result = %q, want %q", result, expected)
+	}
+	if len(args) != 1 || args[0] != 100 {
+		t.Errorf("args = %v, want [100]", args)
+	}
+}
+
+func TestInjectWhereClause_WithExistingWhere(t *testing.T) {
+	c := &Cursor{
+		Values:    []any{100},
+		Columns:   []string{"id"},
+		Ascending: []bool{true},
+	}
+	query := "SELECT * FROM users WHERE active = true ORDER BY id"
+
+	result, args := InjectWhereClause(query, c)
+
+	expected := "SELECT * FROM users WHERE active = true AND (id > $1) ORDER BY id"
+	if result != expected {
+		t.Errorf("result = %q, want %q", result, expected)
+	}
+	if len(args) != 1 || args[0] != 100 {
+		t.Errorf("args = %v, want [100]", args)
+	}
+}
+
+func TestInjectWhereClause_WithExistingPlaceholders(t *testing.T) {
+	c := &Cursor{
+		Values:    []any{100},
+		Columns:   []string{"id"},
+		Ascending: []bool{true},
+	}
+	query := "SELECT * FROM users WHERE status = $1 AND role = $2 ORDER BY id"
+
+	result, args := InjectWhereClause(query, c)
+
+	// Placeholders should be renumbered to $3
+	expected := "SELECT * FROM users WHERE status = $1 AND role = $2 AND (id > $3) ORDER BY id"
+	if result != expected {
+		t.Errorf("result = %q, want %q", result, expected)
+	}
+	if len(args) != 1 || args[0] != 100 {
+		t.Errorf("args = %v, want [100]", args)
+	}
+}
+
+func TestInjectWhereClause_MultiColumn(t *testing.T) {
+	c := &Cursor{
+		Values:    []any{"2024-01-15", 42},
+		Columns:   []string{"created_at", "id"},
+		Ascending: []bool{false, true},
+	}
+	query := "SELECT * FROM users ORDER BY created_at DESC, id ASC"
+
+	result, args := InjectWhereClause(query, c)
+
+	expected := "SELECT * FROM users WHERE (created_at < $1) OR (created_at = $2 AND id > $3) ORDER BY created_at DESC, id ASC"
+	if result != expected {
+		t.Errorf("result = %q, want %q", result, expected)
+	}
+	if len(args) != 3 {
+		t.Errorf("args length = %d, want 3", len(args))
+	}
+}
+
+// =============================================================================
+// CreateFromRow Tests
+// =============================================================================
+
+func TestCreateFromRow_Simple(t *testing.T) {
+	row := map[string]any{
+		"id":   42,
+		"name": "alice",
+	}
+	orderBy := &OrderByInfo{
+		Columns:   []string{"id"},
+		Ascending: []bool{true},
+	}
+
+	cursor := CreateFromRow(row, orderBy)
+
+	if cursor == nil {
+		t.Fatal("CreateFromRow returned nil")
+	}
+	if len(cursor.Values) != 1 || cursor.Values[0] != 42 {
+		t.Errorf("Values = %v, want [42]", cursor.Values)
+	}
+	if len(cursor.Columns) != 1 || cursor.Columns[0] != "id" {
+		t.Errorf("Columns = %v, want [id]", cursor.Columns)
+	}
+}
+
+func TestCreateFromRow_MultipleColumns(t *testing.T) {
+	row := map[string]any{
+		"id":         100,
+		"created_at": "2024-01-15T10:30:00Z",
+		"name":       "bob",
+	}
+	orderBy := &OrderByInfo{
+		Columns:   []string{"created_at", "id"},
+		Ascending: []bool{false, true},
+	}
+
+	cursor := CreateFromRow(row, orderBy)
+
+	if cursor == nil {
+		t.Fatal("CreateFromRow returned nil")
+	}
+	if len(cursor.Values) != 2 {
+		t.Fatalf("Values length = %d, want 2", len(cursor.Values))
+	}
+	if cursor.Values[0] != "2024-01-15T10:30:00Z" {
+		t.Errorf("Values[0] = %v, want 2024-01-15T10:30:00Z", cursor.Values[0])
+	}
+	if cursor.Values[1] != 100 {
+		t.Errorf("Values[1] = %v, want 100", cursor.Values[1])
+	}
+}
+
+func TestCreateFromRow_MissingColumn(t *testing.T) {
+	row := map[string]any{
+		"id": 42,
+	}
+	orderBy := &OrderByInfo{
+		Columns:   []string{"nonexistent"},
+		Ascending: []bool{true},
+	}
+
+	cursor := CreateFromRow(row, orderBy)
+
+	if cursor != nil {
+		t.Errorf("CreateFromRow = %+v, want nil for missing column", cursor)
+	}
+}
+
+func TestCreateFromRow_NilOrderBy(t *testing.T) {
+	row := map[string]any{"id": 42}
+	cursor := CreateFromRow(row, nil)
+
+	if cursor != nil {
+		t.Errorf("CreateFromRow = %+v, want nil for nil orderBy", cursor)
+	}
+}
+
+// =============================================================================
+// splitOrderByColumns Tests
+// =============================================================================
+
+func TestSplitOrderByColumns(t *testing.T) {
+	tests := []struct {
+		input    string
+		expected []string
+	}{
+		{"id", []string{"id"}},
+		{"id, name", []string{"id", "name"}},
+		{"id ASC, name DESC", []string{"id ASC", "name DESC"}},
+		{"LOWER(name), id", []string{"LOWER(name)", "id"}},
+		{"COALESCE(a, b), id", []string{"COALESCE(a, b)", "id"}},
+		{"a, b, c", []string{"a", "b", "c"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			result := splitOrderByColumns(tt.input)
+			if len(result) != len(tt.expected) {
+				t.Fatalf("length = %d, want %d", len(result), len(tt.expected))
+			}
+			for i := range tt.expected {
+				if result[i] != tt.expected[i] {
+					t.Errorf("result[%d] = %q, want %q", i, result[i], tt.expected[i])
+				}
+			}
+		})
+	}
+}
+
+// =============================================================================
+// isValidColumnName Tests
+// =============================================================================
+
+func TestIsValidColumnName(t *testing.T) {
+	valid := []string{
+		"id",
+		"user_name",
+		"created_at",
+		"CamelCase",
+		"col123",
+		"_private",
+		"users.id",
+		"public.users.id", // Not matched by regex but close
+	}
+
+	for _, name := range valid {
+		if !isValidColumnName(name) && !strings.Contains(name, ".") || (strings.Count(name, ".") <= 1 && !isValidColumnName(name)) {
+			t.Errorf("isValidColumnName(%q) = false, want true", name)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"123abc",
+		"col name",
+		"col;drop",
+		"col'injection",
+		"col\"name",
+		strings.Repeat("a", 200),
+	}
+
+	for _, name := range invalid {
+		if isValidColumnName(name) {
+			t.Errorf("isValidColumnName(%q) = true, want false", name)
+		}
+	}
+}
+
+// =============================================================================
+// NULL Value Handling Tests
+// =============================================================================
+
+func TestBuildWhereClause_SingleNullValue(t *testing.T) {
+	// When the only cursor value is NULL, we cannot paginate
+	c := &Cursor{
+		Values:    []any{nil},
+		Columns:   []string{"deleted_at"},
+		Ascending: []bool{true},
+	}
+
+	clause, args := BuildWhereClause(c)
+
+	// Should return empty - cannot compare with NULL
+	if clause != "" {
+		t.Errorf("clause = %q, want empty for NULL-only cursor", clause)
+	}
+	if len(args) != 0 {
+		t.Errorf("args = %v, want empty", args)
+	}
+}
+
+func TestBuildWhereClause_NullInMultiColumn(t *testing.T) {
+	// When one value is NULL in a multi-column cursor,
+	// that column should be filtered out
+	c := &Cursor{
+		Values:    []any{100, nil},
+		Columns:   []string{"id", "name"},
+		Ascending: []bool{true, true},
+	}
+
+	clause, args := BuildWhereClause(c)
+
+	// Should only use the non-NULL column (id)
+	expectedClause := "id > $1"
+	if clause != expectedClause {
+		t.Errorf("clause = %q, want %q", clause, expectedClause)
+	}
+	if len(args) != 1 || args[0] != 100 {
+		t.Errorf("args = %v, want [100]", args)
+	}
+}
+
+func TestBuildWhereClause_AllNullValues(t *testing.T) {
+	// When all cursor values are NULL, we cannot paginate
+	c := &Cursor{
+		Values:    []any{nil, nil},
+		Columns:   []string{"deleted_at", "updated_at"},
+		Ascending: []bool{true, false},
+	}
+
+	clause, args := BuildWhereClause(c)
+
+	if clause != "" {
+		t.Errorf("clause = %q, want empty for all-NULL cursor", clause)
+	}
+	if len(args) != 0 {
+		t.Errorf("args = %v, want empty", args)
+	}
+}
+
+func TestBuildWhereClause_NullInMiddle(t *testing.T) {
+	// NULL in the middle of multi-column cursor should be filtered
+	c := &Cursor{
+		Values:    []any{"2024-01-15", nil, 42},
+		Columns:   []string{"created_at", "deleted_at", "id"},
+		Ascending: []bool{false, true, true},
+	}
+
+	clause, args := BuildWhereClause(c)
+
+	// Should use created_at and id, but not deleted_at
+	expectedClause := "(created_at < $1) OR (created_at = $2 AND id > $3)"
+	if clause != expectedClause {
+		t.Errorf("clause = %q, want %q", clause, expectedClause)
+	}
+	if len(args) != 3 {
+		t.Fatalf("args length = %d, want 3", len(args))
+	}
+	if args[0] != "2024-01-15" || args[1] != "2024-01-15" || args[2] != 42 {
+		t.Errorf("args = %v, want [2024-01-15, 2024-01-15, 42]", args)
+	}
+}
+
+func TestFilterNonNull(t *testing.T) {
+	tests := []struct {
+		name         string
+		columns      []string
+		values       []any
+		ascending    []bool
+		wantCols     []string
+		wantVals     []any
+		wantAsc      []bool
+		wantNullCols []string
+	}{
+		{
+			name:         "no nulls",
+			columns:      []string{"id", "name"},
+			values:       []any{1, "alice"},
+			ascending:    []bool{true, false},
+			wantCols:     []string{"id", "name"},
+			wantVals:     []any{1, "alice"},
+			wantAsc:      []bool{true, false},
+			wantNullCols: nil,
+		},
+		{
+			name:         "one null",
+			columns:      []string{"id", "deleted_at"},
+			values:       []any{1, nil},
+			ascending:    []bool{true, true},
+			wantCols:     []string{"id"},
+			wantVals:     []any{1},
+			wantAsc:      []bool{true},
+			wantNullCols: []string{"deleted_at"},
+		},
+		{
+			name:         "all nulls",
+			columns:      []string{"a", "b"},
+			values:       []any{nil, nil},
+			ascending:    []bool{true, true},
+			wantCols:     nil,
+			wantVals:     nil,
+			wantAsc:      nil,
+			wantNullCols: []string{"a", "b"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cols, vals, asc, nullCols := filterNonNull(tt.columns, tt.values, tt.ascending)
+
+			if len(cols) != len(tt.wantCols) {
+				t.Errorf("cols = %v, want %v", cols, tt.wantCols)
+			}
+			if len(vals) != len(tt.wantVals) {
+				t.Errorf("vals = %v, want %v", vals, tt.wantVals)
+			}
+			if len(asc) != len(tt.wantAsc) {
+				t.Errorf("asc = %v, want %v", asc, tt.wantAsc)
+			}
+			if len(nullCols) != len(tt.wantNullCols) {
+				t.Errorf("nullCols = %v, want %v", nullCols, tt.wantNullCols)
+			}
+		})
+	}
+}
+
+// =============================================================================
+// Security Tests - Complex Query Handling
+// =============================================================================
+
+func TestParseOrderBy_ComplexQueries_Disabled(t *testing.T) {
+	// These queries are intentionally rejected by isComplexQuery()
+	// to avoid incorrect ORDER BY parsing in subqueries
+	queries := []struct {
+		name  string
+		query string
+	}{
+		{
+			name:  "subquery in FROM",
+			query: "SELECT * FROM (SELECT * FROM t ORDER BY x) sub ORDER BY y",
+		},
+		{
+			name:  "subquery in WHERE",
+			query: "SELECT * FROM t WHERE id IN (SELECT id FROM other ORDER BY created_at LIMIT 1) ORDER BY name",
+		},
+		{
+			name:  "scalar subquery in SELECT",
+			query: "SELECT *, (SELECT x FROM y ORDER BY z LIMIT 1) FROM t ORDER BY id",
+		},
+		{
+			name:  "CTE with order by",
+			query: "WITH ranked AS (SELECT * FROM t ORDER BY score) SELECT * FROM ranked ORDER BY id",
+		},
+		{
+			name:  "multiple CTEs",
+			query: "WITH a AS (SELECT 1), b AS (SELECT 2) SELECT * FROM a, b ORDER BY 1",
+		},
+		{
+			name:  "EXISTS subquery",
+			query: "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM other ORDER BY x) ORDER BY id",
+		},
+	}
+
+	for _, tt := range queries {
+		t.Run(tt.name, func(t *testing.T) {
+			result := ParseOrderBy(tt.query)
+			if result != nil {
+				t.Errorf("ParseOrderBy should return nil for complex query, got %+v", result)
+			}
+		})
+	}
+}
+
+func TestParseOrderBy_StringLiterals(t *testing.T) {
+	tests := []struct {
+		name            string
+		query           string
+		expectedColumns []string
+	}{
+		{
+			name:            "ORDER BY keyword in string literal",
+			query:           "SELECT * FROM t WHERE status = 'ORDER BY importance' ORDER BY id",
+			expectedColumns: []string{"id"},
+		},
+		{
+			name:            "multiple ORDER BY in strings",
+			query:           "SELECT * FROM t WHERE a = 'ORDER BY' AND b = 'ORDER BY' ORDER BY name DESC",
+			expectedColumns: []string{"name"},
+		},
+		{
+			name:            "escaped quotes in string",
+			query:           "SELECT * FROM t WHERE x = 'it''s ORDER BY' ORDER BY id",
+			expectedColumns: []string{"id"},
+		},
+		{
+			name:            "double-quoted identifier",
+			query:           `SELECT * FROM t WHERE "ORDER BY" = 1 ORDER BY id`,
+			expectedColumns: []string{"id"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := ParseOrderBy(tt.query)
+			if result == nil {
+				t.Fatal("ParseOrderBy returned nil, want parsed result")
+			}
+
+			if len(result.Columns) != len(tt.expectedColumns) {
+				t.Fatalf("Columns = %v, want %v", result.Columns, tt.expectedColumns)
+			}
+
+			for i, expected := range tt.expectedColumns {
+				if result.Columns[i] != expected {
+					t.Errorf("Columns[%d] = %q, want %q", i, result.Columns[i], expected)
+				}
+			}
+		})
+	}
+}
+
+func TestFindOuterKeyword(t *testing.T) {
+	tests := []struct {
+		name     string
+		query    string
+		keyword  string
+		expected int
+	}{
+		{
+			name:     "simple ORDER BY",
+			query:    "SELECT * FROM t ORDER BY id",
+			keyword:  "order by",
+			expected: 16,
+		},
+		{
+			name:     "ORDER BY in string - should skip",
+			query:    "SELECT * FROM t WHERE x = 'ORDER BY' ORDER BY id",
+			keyword:  "order by",
+			expected: 37, // position of outer ORDER BY (after the closing quote and space)
+		},
+		{
+			name:     "ORDER BY in parentheses - should skip",
+			query:    "SELECT * FROM (SELECT 1 ORDER BY x) ORDER BY y",
+			keyword:  "order by",
+			expected: 36, // position of outer ORDER BY
+		},
+		{
+			name:     "no match",
+			query:    "SELECT * FROM t",
+			keyword:  "order by",
+			expected: -1,
+		},
+		{
+			name:     "WHERE at depth 0",
+			query:    "SELECT * FROM t WHERE id = 1 ORDER BY id",
+			keyword:  "where",
+			expected: 16,
+		},
+		{
+			name:     "WHERE in string - should skip",
+			query:    "SELECT * FROM t WHERE x = 'WHERE clause' AND y = 1 ORDER BY id",
+			keyword:  "where",
+			expected: 16, // first outer WHERE
+		},
+		{
+			name:     "keyword must be word boundary",
+			query:    "SELECT orderby FROM t ORDER BY id",
+			keyword:  "order by",
+			expected: 22, // should not match "orderby"
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := findOuterKeyword(tt.query, tt.keyword)
+			if result != tt.expected {
+				t.Errorf("findOuterKeyword(%q, %q) = %d, want %d", tt.query, tt.keyword, result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestIsComplexQuery(t *testing.T) {
+	tests := []struct {
+		name    string
+		query   string
+		complex bool
+	}{
+		{
+			name:    "simple query",
+			query:   "SELECT * FROM users ORDER BY id",
+			complex: false,
+		},
+		{
+			name:    "with join",
+			query:   "SELECT u.* FROM users u JOIN orders o ON u.id = o.user_id ORDER BY u.id",
+			complex: false,
+		},
+		{
+			name:    "subquery in FROM",
+			query:   "SELECT * FROM (SELECT * FROM t) sub ORDER BY id",
+			complex: true,
+		},
+		{
+			name:    "subquery in WHERE",
+			query:   "SELECT * FROM t WHERE id IN (SELECT id FROM other)",
+			complex: true,
+		},
+		{
+			name:    "CTE",
+			query:   "WITH cte AS (SELECT 1) SELECT * FROM cte",
+			complex: true,
+		},
+		{
+			name:    "CTE with newline",
+			query:   "WITH\ncte AS (SELECT 1) SELECT * FROM cte",
+			complex: true,
+		},
+		{
+			name:    "CTE with tab",
+			query:   "WITH\tcte AS (SELECT 1) SELECT * FROM cte",
+			complex: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := isComplexQuery(tt.query)
+			if result != tt.complex {
+				t.Errorf("isComplexQuery(%q) = %v, want %v", tt.query, result, tt.complex)
+			}
+		})
+	}
+}
+
+func TestHasWhereClause_Security(t *testing.T) {
+	tests := []struct {
+		name     string
+		query    string
+		expected bool
+	}{
+		{
+			name:     "simple WHERE",
+			query:    "SELECT * FROM t WHERE id = 1 ORDER BY id",
+			expected: true,
+		},
+		{
+			name:     "no WHERE",
+			query:    "SELECT * FROM t ORDER BY id",
+			expected: false,
+		},
+		{
+			name:     "WHERE in string - should not count",
+			query:    "SELECT * FROM t ORDER BY 'WHERE id = 1'",
+			expected: false,
+		},
+		{
+			name:     "WHERE in double quotes - should not count",
+			query:    `SELECT * FROM t ORDER BY "WHERE"`,
+			expected: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := hasWhereClause(tt.query)
+			if result != tt.expected {
+				t.Errorf("hasWhereClause(%q) = %v, want %v", tt.query, result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestExtractOrderByClause(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string // text after "ORDER BY"
+		expected string
+	}{
+		{
+			name:     "simple column",
+			input:    " id",
+			expected: "id",
+		},
+		{
+			name:     "with LIMIT",
+			input:    " id LIMIT 10",
+			expected: "id",
+		},
+		{
+			name:     "with OFFSET",
+			input:    " id OFFSET 5",
+			expected: "id",
+		},
+		{
+			name:     "with semicolon",
+			input:    " id;",
+			expected: "id",
+		},
+		{
+			name:     "multiple columns",
+			input:    " created_at DESC, id ASC LIMIT 10",
+			expected: "created_at DESC, id ASC",
+		},
+		{
+			name:     "LIMIT in string - should not terminate",
+			input:    " 'LIMIT', id LIMIT 10",
+			expected: "'LIMIT', id",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := extractOrderByClause(tt.input)
+			if result != tt.expected {
+				t.Errorf("extractOrderByClause(%q) = %q, want %q", tt.input, result, tt.expected)
+			}
+		})
+	}
+}

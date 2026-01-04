@@ -1,4 +1,45 @@
 // Package schema provides database schema introspection and caching for LLM context.
+//
+// The schema cache loads table structures, column types, primary keys, and foreign keys
+// from the database. This information is used to provide context to LLM providers when
+// generating SQL queries, helping them understand the data model.
+//
+// The cache is populated at startup and can be refreshed via the /api/v1/schema/refresh
+// endpoint. It is thread-safe and supports concurrent reads (common case) and occasional
+// writes (refresh).
+//
+// Schema Information Captured:
+// - Table names
+// - Column names, types (int, varchar, timestamp, etc.), and nullability
+// - Primary key columns
+// - Foreign key relationships with target table/column
+// - Row count estimates (from PostgreSQL statistics)
+// - Column comments (from PostgreSQL pg_description)
+//
+// Thread Safety:
+// Cache operations are protected by sync.RWMutex. GetTables, ToText, and other
+// read operations can run concurrently. Load() acquires a write lock but is fast
+// (runs once at startup and on explicit refresh).
+//
+// Usage:
+//
+//	// Create and load at startup
+//	cache := schema.NewCache()
+//	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+//	defer cancel()
+//	if err := cache.Load(ctx, db); err != nil {
+//	    log.Fatal(err)
+//	}
+//
+//	// Use in LLM context
+//	schemaText := cache.ToText()
+//	resp, _ := llmProvider.GenerateSQL(ctx, llm.GenerateRequest{
+//	    Prompt: "Find users created today",
+//	    Schema: schemaText,
+//	})
+//
+//	// Refresh when schema changes
+//	cache.Load(ctx, db)
 package schema
 
 import (
@@ -11,42 +52,99 @@ import (
 )
 
 // Cache holds the database schema information for LLM context.
+// It is safe for concurrent read access (the common case) via RWMutex.
+// Write access is serialized (only at startup and during refresh).
 type Cache struct {
-	Tables      []Table
-	LastRefresh time.Time
-	mu          sync.RWMutex
+	Tables      []Table      // Database tables
+	LastRefresh time.Time    // When the cache was last loaded
+	mu          sync.RWMutex // Protects Tables and LastRefresh
 }
 
 // Table represents a database table and its structure.
 type Table struct {
-	Name        string
-	Columns     []Column
-	ForeignKeys []ForeignKey
-	RowEstimate int64
+	Name        string       // Table name (e.g., "users")
+	Columns     []Column     // Columns in the table
+	ForeignKeys []ForeignKey // Foreign key relationships
+	RowEstimate int64        // Approximate row count from PostgreSQL statistics
 }
 
 // Column represents a table column.
 type Column struct {
-	Name     string
-	Type     string
-	Nullable bool
-	IsPK     bool
-	Comment  string
+	Name     string // Column name (e.g., "id", "email")
+	Type     string // Column data type (e.g., "integer", "text", "timestamp")
+	Nullable bool   // Whether NULL values are allowed
+	IsPK     bool   // Whether this column is part of the primary key
+	Comment  string // Column comment from PostgreSQL, if any
 }
 
-// ForeignKey represents a foreign key relationship.
+// ForeignKey represents a foreign key relationship between tables.
 type ForeignKey struct {
-	Column        string
-	ForeignTable  string
-	ForeignColumn string
+	Column        string // Local column name that references another table
+	ForeignTable  string // Target table name
+	ForeignColumn string // Target column name in the foreign table
+}
+
+// FilterOptions controls what schema information is included in LLM exports.
+// Use for secure-by-default configuration to minimize data exposure to LLM providers.
+type FilterOptions struct {
+	IncludeComments  bool     // Include column comments (false = exclude for security)
+	IncludeRowCounts bool     // Include row count estimates (false = exclude)
+	ExcludeTables    []string // Glob patterns for tables to exclude (e.g., "pg_*", "_*")
+}
+
+// MaxCommentLength is the maximum allowed length for column comments.
+// Comments longer than this are truncated to prevent prompt injection via excessively long text.
+const MaxCommentLength = 200
+
+// DeepCopy returns a deep copy of the Table, including all nested slices.
+// This prevents callers from corrupting cached data by modifying returned values.
+func (t Table) DeepCopy() Table {
+	cp := Table{
+		Name:        t.Name,
+		RowEstimate: t.RowEstimate,
+	}
+
+	// Deep copy columns (Column has no slices, so element copy is sufficient)
+	if len(t.Columns) > 0 {
+		cp.Columns = make([]Column, len(t.Columns))
+		copy(cp.Columns, t.Columns)
+	}
+
+	// Deep copy foreign keys (ForeignKey has no slices, so element copy is sufficient)
+	if len(t.ForeignKeys) > 0 {
+		cp.ForeignKeys = make([]ForeignKey, len(t.ForeignKeys))
+		copy(cp.ForeignKeys, t.ForeignKeys)
+	}
+
+	return cp
 }
 
 // NewCache creates an empty schema cache.
+// You must call Load() before using the cache.
 func NewCache() *Cache {
 	return &Cache{}
 }
 
 // Load fetches the schema from the database and caches it.
+//
+// This method queries the database to retrieve:
+// - Table names from information_schema.tables
+// - Column definitions, types, and nullability
+// - Primary key constraints
+// - Foreign key relationships
+// - Row count estimates from PostgreSQL statistics
+// - Column comments from PostgreSQL pg_description
+//
+// Returns an error if any database query fails. Some errors are non-fatal:
+// - Row count estimates are optional; missing statistics don't cause failure
+//
+// Load should be called:
+// - Once at application startup (with timeout from app config)
+// - Again when schema changes (via /api/v1/schema/refresh endpoint)
+// - After migrations that add/remove tables or columns
+//
+// The operation acquires a write lock on the cache, but is fast
+// (typically < 100ms for typical schemas).
 func (c *Cache) Load(ctx context.Context, db *sql.DB) error {
 	tables, err := loadTables(ctx, db)
 	if err != nil {
@@ -61,17 +159,40 @@ func (c *Cache) Load(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-// GetTables returns a copy of the cached tables.
+// GetTables returns a deep copy of the cached tables.
+// This is a read operation that doesn't block other readers.
+// A deep copy is returned to prevent callers from corrupting cached data
+// by modifying the returned tables, columns, or foreign keys.
 func (c *Cache) GetTables() []Table {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	tables := make([]Table, len(c.Tables))
-	copy(tables, c.Tables)
-	return tables
+	result := make([]Table, len(c.Tables))
+	for i, t := range c.Tables {
+		result[i] = t.DeepCopy()
+	}
+	return result
 }
 
-// ToText serializes the schema to a text format suitable for LLM prompts.
+// ToText serializes the schema to a human-readable text format suitable for LLM prompts.
+//
+// Output format:
+//
+//	TABLE: users (~150 rows)
+//	  - id: integer, PK, NOT NULL
+//	  - email: text, NOT NULL
+//	  - created_at: timestamp, NOT NULL // Account creation time
+//	  - age: integer, nullable
+//	  - department_id: integer, NOT NULL -> departments.id
+//
+// The format includes:
+// - Table name and row count estimate
+// - Column name, type, and constraints (PK, NOT NULL)
+// - Foreign key targets (table.column)
+// - Column comments (if present)
+//
+// This output is sent to the LLM to provide context for SQL generation.
+// Returns "(no tables found)" if the cache is empty.
 func (c *Cache) ToText() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -91,13 +212,15 @@ func (c *Cache) ToText() string {
 }
 
 // TableCount returns the number of cached tables.
+// This is a fast read operation suitable for monitoring.
 func (c *Cache) TableCount() int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return len(c.Tables)
 }
 
-// GetLastRefresh returns when the schema was last refreshed.
+// GetLastRefresh returns the timestamp when the cache was last loaded.
+// Useful for monitoring and health checks to detect stale caches.
 func (c *Cache) GetLastRefresh() time.Time {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

@@ -161,8 +161,8 @@
       gap: 10px;
     }
     .status strong { color: var(--text); }
-    .status .error { color: var(--danger); }
-    .status .success { color: var(--success); }
+    .status.error { color: var(--danger); }
+    .status.success { color: var(--success); }
     .preview {
       margin-top: 16px;
       background: var(--panel-2);
@@ -402,30 +402,30 @@
       generateButton.textContent = 'Generating...';
 
       try {
-        const res = await fetch('/generate-sql', {
+        const res = await fetch('/api/v1/generate-sql', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ prompt })
         });
 
-        const data = await res.json();
+        const response = await res.json();
 
-        if (data.error) {
-          setStatus(data.error, 'error');
+        if (!response.success) {
+          setStatus(response.error?.message || 'Generation failed', 'error');
           return;
         }
 
-        if (data.missing) {
-          missingInfo.textContent = data.missing;
+        if (response.data?.missing) {
+          missingInfo.textContent = response.data.missing;
           missingInfo.style.display = 'block';
           setStatus('Cannot generate query for this request.', 'error');
           return;
         }
 
-        if (data.sql) {
-          queryInput.value = data.sql;
+        if (response.data?.sql) {
+          queryInput.value = response.data.sql;
           queryInput.focus();
-          const tokenInfo = data.tokens ? ' (' + data.tokens + ' tokens)' : '';
+          const tokenInfo = response.data.tokens ? ' (' + response.data.tokens + ' tokens)' : '';
           setStatus('SQL generated' + tokenInfo, 'success');
         }
       } catch (err) {
@@ -452,29 +452,31 @@
       preview.classList.remove('has-error');
 
       try {
-        const res = await fetch('/query', {
+        const res = await fetch('/api/v1/query', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ query, limit })
         });
 
-        const data = await res.json();
-        if (!res.ok || data.error) {
-          setStatus(data.error || 'Server error', 'error');
+        const response = await res.json();
+        if (!response.success) {
+          const errorMsg = response.error?.message || 'Server error';
+          setStatus(errorMsg, 'error');
           preview.classList.add('has-error');
-          emptyState.textContent = data.error || 'Query failed';
+          emptyState.textContent = errorMsg;
           emptyState.style.display = 'block';
           exportButton.disabled = true;
           return;
         }
 
-        const rows = data.rows || [];
-        renderTable(data.columns || [], rows);
+        const rows = response.data?.rows || [];
+        renderTable(response.data?.columns || [], rows);
         exportButton.disabled = rows.length === 0;
         const parts = [];
-        parts.push(data.count + ' row' + (data.count === 1 ? '' : 's'));
-        if (data.more) parts.push('truncated');
-        if (data.durationMs != null) parts.push(data.durationMs + ' ms');
+        const rowCount = response.meta?.row_count || rows.length;
+        parts.push(rowCount + ' row' + (rowCount === 1 ? '' : 's'));
+        if (response.meta?.has_more) parts.push('truncated');
+        if (response.meta?.query_time_ms != null) parts.push(response.meta.query_time_ms.toFixed(1) + ' ms');
         setStatus(parts.join(' · '), 'success');
       } catch (err) {
         console.error(err);
@@ -497,15 +499,22 @@
       exportButton.disabled = true;
 
       try {
-        const res = await fetch('/export', {
+        const res = await fetch('/api/v1/export', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ query })
         });
 
         if (!res.ok) {
-          const text = await res.text();
-          setStatus(text || 'Export failed', 'error');
+          // Export endpoint may return JSON error envelope or plain text
+          const contentType = res.headers.get('content-type') || '';
+          if (contentType.includes('application/json')) {
+            const errResponse = await res.json();
+            setStatus(errResponse.error?.message || 'Export failed', 'error');
+          } else {
+            const text = await res.text();
+            setStatus(text || 'Export failed', 'error');
+          }
           return;
         }
 

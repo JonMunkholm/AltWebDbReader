@@ -1,0 +1,769 @@
+openapi: 3.0.3
+
+info:
+  title: WebDbReader API
+  version: 1.0.0
+  description: |
+    A secure, read-only SQL query interface for PostgreSQL databases.
+
+    WebDbReader provides:
+    - SQL query execution with result pagination
+    - CSV export of query results
+    - Database schema introspection
+    - LLM-powered SQL generation from natural language
+
+    All modifying operations (INSERT, UPDATE, DELETE) are blocked.
+    Only SELECT queries are permitted.
+  contact:
+    name: WebDbReader
+  license:
+    name: MIT
+
+servers:
+  - url: http://localhost:8080
+    description: Development server
+  - url: /api/v1
+    description: Production (relative path)
+
+tags:
+  - name: Query
+    description: Execute SQL queries and export results
+  - name: Schema
+    description: Database schema introspection
+  - name: AI
+    description: LLM-powered SQL generation
+  - name: Health
+    description: Health check endpoints
+
+security:
+  - apiKey: []
+  - bearerAuth: []
+  - basicAuth: []
+
+paths:
+  /query:
+    post:
+      operationId: executeQuery
+      summary: Execute SQL query
+      description: |
+        Executes a read-only SQL query against the database and returns results as JSON.
+
+        Only SELECT queries are allowed. The query is validated before execution
+        to prevent SQL injection and block modifying statements.
+
+        Results are paginated using the `limit` parameter. When more rows exist
+        beyond the limit, the `more` field in the response is set to `true`.
+      tags:
+        - Query
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QueryRequest'
+            examples:
+              simple:
+                summary: Simple SELECT query
+                value:
+                  query: "SELECT id, name, email FROM users LIMIT 10"
+                  limit: 100
+              withJoin:
+                summary: Query with JOIN
+                value:
+                  query: "SELECT u.name, o.total FROM users u JOIN orders o ON u.id = o.user_id"
+                  limit: 50
+      responses:
+        '200':
+          description: Query executed successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QueryResponse'
+              examples:
+                success:
+                  summary: Successful query result
+                  value:
+                    columns: ["id", "name", "email"]
+                    rows:
+                      - [1, "Alice", "alice@example.com"]
+                      - [2, "Bob", "bob@example.com"]
+                    count: 2
+                    more: false
+                    durationMs: 12
+        '400':
+          description: Invalid request or query
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QueryResponse'
+              examples:
+                invalidJson:
+                  summary: Invalid JSON body
+                  value:
+                    error: "invalid JSON body"
+                syntaxError:
+                  summary: SQL syntax error
+                  value:
+                    error: "SQL syntax error in query"
+                notAllowed:
+                  summary: Non-SELECT query blocked
+                  value:
+                    error: "Only SELECT queries are allowed"
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /export:
+    post:
+      operationId: exportCSV
+      summary: Export query results as CSV
+      description: |
+        Executes a SQL query and returns results as a downloadable CSV file.
+
+        The response includes appropriate headers for file download:
+        - `Content-Type: text/csv`
+        - `Content-Disposition: attachment; filename=export.csv`
+
+        Unlike the /query endpoint, this exports all matching rows without pagination.
+      tags:
+        - Query
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExportRequest'
+            examples:
+              simple:
+                summary: Export users table
+                value:
+                  query: "SELECT id, name, email, created_at FROM users"
+      responses:
+        '200':
+          description: CSV file download
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+                example: 'attachment; filename=export.csv'
+          content:
+            text/csv:
+              schema:
+                type: string
+                format: binary
+              examples:
+                csv:
+                  summary: CSV output
+                  value: |
+                    id,name,email,created_at
+                    1,Alice,alice@example.com,2024-01-15T10:30:00Z
+                    2,Bob,bob@example.com,2024-01-16T14:22:00Z
+        '400':
+          description: Invalid request or query
+          content:
+            text/plain:
+              schema:
+                type: string
+              examples:
+                invalidJson:
+                  value: "invalid JSON body"
+                syntaxError:
+                  value: "SQL syntax error in query"
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+
+  /schema:
+    get:
+      operationId: getSchema
+      summary: Get database schema
+      description: |
+        Returns the cached database schema including all tables, columns,
+        data types, primary keys, foreign key relationships, and row estimates.
+
+        The schema is cached at application startup and can be refreshed
+        using the POST /schema/refresh endpoint.
+      tags:
+        - Schema
+      responses:
+        '200':
+          description: Database schema
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SchemaResponse'
+              examples:
+                schema:
+                  summary: Schema with tables
+                  value:
+                    tables:
+                      - name: users
+                        columns:
+                          - name: id
+                            type: integer
+                            nullable: false
+                            isPK: true
+                            comment: "Primary key"
+                          - name: email
+                            type: character varying
+                            nullable: false
+                            isPK: false
+                            comment: "User email address"
+                          - name: created_at
+                            type: timestamp with time zone
+                            nullable: false
+                            isPK: false
+                            comment: ""
+                        foreignKeys: []
+                        rowEstimate: 1500
+                      - name: orders
+                        columns:
+                          - name: id
+                            type: integer
+                            nullable: false
+                            isPK: true
+                            comment: ""
+                          - name: user_id
+                            type: integer
+                            nullable: false
+                            isPK: false
+                            comment: ""
+                          - name: total
+                            type: numeric
+                            nullable: false
+                            isPK: false
+                            comment: ""
+                        foreignKeys:
+                          - column: user_id
+                            foreignTable: users
+                            foreignColumn: id
+                        rowEstimate: 8500
+                    tableCount: 2
+                    lastRefresh: "2024-01-15T10:30:00Z"
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+
+  /schema/refresh:
+    post:
+      operationId: refreshSchema
+      summary: Refresh schema cache
+      description: |
+        Reloads the database schema from PostgreSQL and updates the cache.
+
+        Use this after making DDL changes (CREATE TABLE, ALTER TABLE, etc.)
+        to ensure the cached schema reflects the current database state.
+
+        Returns the updated schema on success.
+      tags:
+        - Schema
+      requestBody:
+        description: No request body required
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Schema refreshed successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SchemaResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+        '500':
+          description: Failed to reload schema
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                dbError:
+                  value:
+                    error: "Database temporarily unavailable"
+
+  /generate-sql:
+    post:
+      operationId: generateSQL
+      summary: Generate SQL from natural language
+      description: |
+        Uses an LLM (Large Language Model) to generate SQL queries from
+        natural language prompts.
+
+        The LLM is provided with the database schema context to generate
+        accurate queries that reference actual tables and columns.
+
+        Generated SQL is validated before being returned to ensure it is
+        a valid SELECT query.
+
+        **Rate limiting**: This endpoint has stricter rate limits (10 req/min)
+        due to the cost of LLM API calls.
+
+        **Availability**: Requires LLM_API_KEY environment variable to be set.
+        Returns 503 if LLM is not configured.
+      tags:
+        - AI
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GenerateSQLRequest'
+            examples:
+              simple:
+                summary: Simple query request
+                value:
+                  prompt: "Show me all users who signed up this month"
+              complex:
+                summary: Complex analytics query
+                value:
+                  prompt: "What are the top 10 products by revenue in the last 30 days?"
+      responses:
+        '200':
+          description: SQL generated successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenerateSQLResponse'
+              examples:
+                success:
+                  summary: Successfully generated SQL
+                  value:
+                    sql: "SELECT id, name, email, created_at FROM users WHERE created_at >= DATE_TRUNC('month', CURRENT_DATE)"
+                    tokens: 150
+                missingInfo:
+                  summary: Need more information
+                  value:
+                    missing: "Which time period should I use for 'recent'? Please specify a date range or number of days."
+                    tokens: 45
+        '400':
+          description: Invalid request or generated query
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenerateSQLResponse'
+              examples:
+                invalidJson:
+                  value:
+                    error: "invalid JSON body"
+                emptyPrompt:
+                  value:
+                    error: "prompt is required"
+                invalidGenerated:
+                  value:
+                    error: "LLM generated invalid query: Only SELECT queries are allowed"
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+        '500':
+          description: LLM generation failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenerateSQLResponse'
+              examples:
+                llmError:
+                  value:
+                    error: "LLM API request failed"
+        '503':
+          description: LLM service not configured
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenerateSQLResponse'
+              examples:
+                notConfigured:
+                  value:
+                    error: "LLM not configured. Set LLM_API_KEY environment variable."
+
+  /health:
+    get:
+      operationId: healthCheck
+      summary: Health check
+      description: |
+        Basic health check endpoint for load balancers and orchestrators.
+
+        Returns 200 OK if the service is running.
+
+        **No authentication required.**
+      tags:
+        - Health
+      security: []
+      responses:
+        '200':
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              examples:
+                healthy:
+                  value:
+                    status: "ok"
+
+  /ready:
+    get:
+      operationId: readinessCheck
+      summary: Readiness check
+      description: |
+        Readiness check endpoint for Kubernetes-style orchestration.
+
+        Returns 200 OK when the service is ready to accept traffic
+        (database connection established, schema loaded, etc.).
+
+        **No authentication required.**
+      tags:
+        - Health
+      security: []
+      responses:
+        '200':
+          description: Service is ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              examples:
+                ready:
+                  value:
+                    status: "ok"
+        '503':
+          description: Service not ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              examples:
+                notReady:
+                  value:
+                    status: "not ready"
+                    reason: "database connection failed"
+
+components:
+  securitySchemes:
+    apiKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: |
+        API key authentication via the X-API-Key header.
+
+        Example: `X-API-Key: your-api-key-here`
+
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Bearer token authentication via the Authorization header.
+
+        Example: `Authorization: Bearer your-api-key-here`
+
+        Note: This uses the same API key as the X-API-Key method.
+
+    basicAuth:
+      type: http
+      scheme: basic
+      description: |
+        HTTP Basic Authentication.
+
+        Requires AUTH_USER and AUTH_PASS to be configured on the server.
+
+  schemas:
+    QueryRequest:
+      type: object
+      required:
+        - query
+      properties:
+        query:
+          type: string
+          description: SQL SELECT query to execute
+          minLength: 1
+          example: "SELECT id, name FROM users LIMIT 10"
+        limit:
+          type: integer
+          description: Maximum number of rows to return (clamped to server-configured limits)
+          minimum: 1
+          default: 100
+          example: 100
+
+    QueryResponse:
+      type: object
+      properties:
+        columns:
+          type: array
+          items:
+            type: string
+          description: Column names from the query result
+          example: ["id", "name", "email"]
+        rows:
+          type: array
+          items:
+            type: array
+            items: {}
+          description: Result rows as arrays of values
+          example: [[1, "Alice", "alice@example.com"], [2, "Bob", "bob@example.com"]]
+        count:
+          type: integer
+          description: Number of rows returned in this response
+          example: 2
+        more:
+          type: boolean
+          description: True if more rows exist beyond the limit
+          example: false
+        durationMs:
+          type: integer
+          format: int64
+          description: Query execution time in milliseconds
+          example: 12
+        error:
+          type: string
+          description: Error message if query failed
+          example: ""
+
+    ExportRequest:
+      type: object
+      required:
+        - query
+      properties:
+        query:
+          type: string
+          description: SQL SELECT query to export
+          minLength: 1
+          example: "SELECT * FROM users"
+
+    GenerateSQLRequest:
+      type: object
+      required:
+        - prompt
+      properties:
+        prompt:
+          type: string
+          description: Natural language description of the desired query
+          minLength: 1
+          example: "Show me all orders from the last 7 days"
+
+    GenerateSQLResponse:
+      type: object
+      properties:
+        sql:
+          type: string
+          description: Generated SQL query (mutually exclusive with missing/error)
+          example: "SELECT * FROM orders WHERE created_at >= NOW() - INTERVAL '7 days'"
+        missing:
+          type: string
+          description: Information needed from user to generate query (mutually exclusive with sql/error)
+          example: "Which status should I filter by?"
+        error:
+          type: string
+          description: Error message if generation failed (mutually exclusive with sql/missing)
+          example: ""
+        tokens:
+          type: integer
+          description: Number of tokens used in LLM request
+          example: 150
+
+    SchemaResponse:
+      type: object
+      properties:
+        tables:
+          type: array
+          items:
+            $ref: '#/components/schemas/Table'
+          description: List of database tables
+        tableCount:
+          type: integer
+          description: Total number of tables
+          example: 15
+        lastRefresh:
+          type: string
+          format: date-time
+          description: When the schema was last refreshed (RFC3339 format)
+          example: "2024-01-15T10:30:00Z"
+
+    Table:
+      type: object
+      properties:
+        name:
+          type: string
+          description: Table name
+          example: "users"
+        columns:
+          type: array
+          items:
+            $ref: '#/components/schemas/Column'
+          description: Table columns
+        foreignKeys:
+          type: array
+          items:
+            $ref: '#/components/schemas/ForeignKey'
+          description: Foreign key relationships
+        rowEstimate:
+          type: integer
+          format: int64
+          description: Estimated row count from pg_class.reltuples
+          example: 1500
+
+    Column:
+      type: object
+      properties:
+        name:
+          type: string
+          description: Column name
+          example: "email"
+        type:
+          type: string
+          description: PostgreSQL data type
+          example: "character varying"
+        nullable:
+          type: boolean
+          description: Whether the column allows NULL values
+          example: false
+        isPK:
+          type: boolean
+          description: Whether this column is part of the primary key
+          example: false
+        comment:
+          type: string
+          description: Column comment from pg_description
+          example: "User email address"
+
+    ForeignKey:
+      type: object
+      properties:
+        column:
+          type: string
+          description: Column name in this table
+          example: "user_id"
+        foreignTable:
+          type: string
+          description: Referenced table name
+          example: "users"
+        foreignColumn:
+          type: string
+          description: Referenced column name
+          example: "id"
+
+    HealthResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: ["ok", "not ready"]
+          description: Health status
+          example: "ok"
+        reason:
+          type: string
+          description: Reason for non-ready status (only present when status is not "ok")
+          example: ""
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          description: Human-readable error message
+          example: "Unauthorized"
+        code:
+          type: string
+          description: Machine-readable error code
+          example: "AUTH_REQUIRED"
+
+  responses:
+    Unauthorized:
+      description: Authentication required
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+            example: 'Basic realm="WebDbReader"'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            unauthorized:
+              value:
+                error: "Unauthorized"
+                code: "AUTH_REQUIRED"
+
+    PayloadTooLarge:
+      description: Request body exceeds size limit
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            tooLarge:
+              value:
+                error: "Request body too large"
+                code: "BODY_TOO_LARGE"
+
+    UnsupportedMediaType:
+      description: Content-Type must be application/json
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            invalidContentType:
+              value:
+                error: "Content-Type must be application/json"
+                code: "INVALID_CONTENT_TYPE"
+
+    RateLimitExceeded:
+      description: Rate limit exceeded
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+            example: 60
+          description: Seconds to wait before retrying
+        X-RateLimit-Limit:
+          schema:
+            type: integer
+            example: 60
+          description: Maximum requests per minute
+        X-RateLimit-Remaining:
+          schema:
+            type: integer
+            example: 0
+          description: Remaining requests in current window
+      content:
+        text/plain:
+          schema:
+            type: string
+          examples:
+            rateLimited:
+              value: "Rate limit exceeded"
+
+    InternalError:
+      description: Internal server error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            internalError:
+              value:
+                error: "Internal server error"
+                code: "INTERNAL_ERROR"

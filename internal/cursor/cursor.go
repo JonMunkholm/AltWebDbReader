@@ -1,0 +1,600 @@
+// Package cursor provides cursor-based pagination for SQL query results.
+//
+// Cursor-based pagination is more performant than OFFSET/LIMIT for large datasets
+// because it uses indexed lookups (WHERE clauses) instead of scanning and skipping rows.
+//
+// A cursor encodes the values of the ORDER BY columns from the last row of a result set.
+// When the cursor is provided on the next request, those values are used to generate
+// a WHERE clause that fetches rows after that position.
+//
+// Example flow:
+//
+//	Page 1: SELECT * FROM users ORDER BY id LIMIT 10
+//	        -> Returns rows 1-10, cursor encodes id=10
+//	Page 2: Request with cursor
+//	        -> Executes: SELECT * FROM users WHERE id > 10 ORDER BY id LIMIT 10
+package cursor
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"regexp"
+	"strings"
+)
+
+// Cursor encodes pagination state for a query result.
+// It stores the ORDER BY column values from the last row, enabling
+// efficient keyset pagination.
+type Cursor struct {
+	// Values holds the last row's values for each ORDER BY column.
+	// Values are stored as JSON-compatible types.
+	Values []any `json:"v"`
+
+	// Columns holds the ORDER BY column names in order.
+	Columns []string `json:"c"`
+
+	// Ascending indicates the sort direction for each column.
+	// true = ASC, false = DESC
+	Ascending []bool `json:"a"`
+}
+
+// Errors returned by cursor operations.
+var (
+	ErrInvalidCursor     = fmt.Errorf("invalid cursor format")
+	ErrCursorMismatch    = fmt.Errorf("cursor does not match query ORDER BY")
+	ErrNoOrderBy         = fmt.Errorf("cursor pagination requires ORDER BY clause")
+	ErrInvalidColumnName = fmt.Errorf("invalid column name in cursor")
+)
+
+// Encode serializes a cursor to a URL-safe base64 string.
+// Returns an empty string if the cursor is nil or has no values.
+func Encode(c *Cursor) string {
+	if c == nil || len(c.Values) == 0 {
+		return ""
+	}
+	data, err := json.Marshal(c)
+	if err != nil {
+		return ""
+	}
+	return base64.URLEncoding.EncodeToString(data)
+}
+
+// Decode parses a base64-encoded cursor string.
+// Returns an error if the cursor is malformed or invalid.
+func Decode(s string) (*Cursor, error) {
+	if s == "" {
+		return nil, nil
+	}
+
+	data, err := base64.URLEncoding.DecodeString(s)
+	if err != nil {
+		return nil, ErrInvalidCursor
+	}
+
+	var c Cursor
+	if err := json.Unmarshal(data, &c); err != nil {
+		return nil, ErrInvalidCursor
+	}
+
+	// Validate cursor structure
+	if len(c.Values) == 0 || len(c.Columns) == 0 {
+		return nil, ErrInvalidCursor
+	}
+	if len(c.Values) != len(c.Columns) || len(c.Ascending) != len(c.Columns) {
+		return nil, ErrInvalidCursor
+	}
+
+	// Validate column names (prevent SQL injection)
+	for _, col := range c.Columns {
+		if !isValidColumnName(col) {
+			return nil, ErrInvalidColumnName
+		}
+	}
+
+	return &c, nil
+}
+
+// validColumnNameRegex matches valid SQL identifiers.
+// Allows: letters, digits, underscores, and optionally table.column format.
+// This is a security measure to prevent SQL injection via cursor tampering.
+var validColumnNameRegex = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)?$`)
+
+// isValidColumnName checks if a column name is a valid SQL identifier.
+func isValidColumnName(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	return validColumnNameRegex.MatchString(name)
+}
+
+// filterNonNull removes columns with NULL values from cursor data.
+// NULL values break SQL comparisons (col > NULL is UNKNOWN, not TRUE/FALSE),
+// so we exclude them from the WHERE clause.
+//
+// Returns filtered columns, values, and ascending flags.
+// Also returns a list of column names that had NULL values (for logging).
+func filterNonNull(columns []string, values []any, ascending []bool) ([]string, []any, []bool, []string) {
+	var filteredCols []string
+	var filteredVals []any
+	var filteredAsc []bool
+	var nullCols []string
+
+	for i := range columns {
+		if values[i] == nil {
+			nullCols = append(nullCols, columns[i])
+			continue
+		}
+		filteredCols = append(filteredCols, columns[i])
+		filteredVals = append(filteredVals, values[i])
+		filteredAsc = append(filteredAsc, ascending[i])
+	}
+
+	return filteredCols, filteredVals, filteredAsc, nullCols
+}
+
+// BuildWhereClause generates a WHERE clause for cursor-based pagination.
+// The clause selects rows that come after the cursor position in sort order.
+//
+// For single-column ORDER BY (id ASC), generates: WHERE id > $1
+// For multi-column ORDER BY (a ASC, b DESC), generates:
+//
+//	WHERE (a > $1) OR (a = $1 AND b < $2)
+//
+// NULL values in the cursor are filtered out because SQL comparisons with NULL
+// evaluate to UNKNOWN (not TRUE or FALSE), which would skip rows incorrectly.
+// A warning is logged when NULL values are encountered.
+//
+// Returns the WHERE clause (without the "WHERE" keyword) and parameter values.
+// Returns empty string and nil slice if cursor is nil or all values are NULL.
+func BuildWhereClause(c *Cursor) (string, []any) {
+	if c == nil || len(c.Values) == 0 {
+		return "", nil
+	}
+
+	// Filter out NULL values - they break SQL comparisons
+	columns, values, ascending, nullCols := filterNonNull(c.Columns, c.Values, c.Ascending)
+
+	if len(nullCols) > 0 {
+		slog.Warn("cursor contains NULL values which cannot be used for comparison",
+			"null_columns", nullCols,
+			"remaining_columns", columns)
+	}
+
+	if len(columns) == 0 {
+		// All values were NULL - cannot paginate
+		slog.Warn("cursor pagination failed: all column values are NULL")
+		return "", nil
+	}
+
+	// Single column case - simple and common
+	if len(columns) == 1 {
+		op := ">"
+		if !ascending[0] {
+			op = "<"
+		}
+		clause := fmt.Sprintf("%s %s $1", columns[0], op)
+		return clause, []any{values[0]}
+	}
+
+	// Multi-column case: build OR-based expansion
+	// For (a ASC, b DESC) with values [10, 'foo']:
+	// (a > 10) OR (a = 10 AND b < 'foo')
+	var parts []string
+	var args []any
+	paramIdx := 1
+
+	for i := range columns {
+		var conditions []string
+
+		// Equality conditions for all preceding columns
+		for j := 0; j < i; j++ {
+			conditions = append(conditions, fmt.Sprintf("%s = $%d", columns[j], paramIdx))
+			args = append(args, values[j])
+			paramIdx++
+		}
+
+		// Comparison for current column
+		op := ">"
+		if !ascending[i] {
+			op = "<"
+		}
+		conditions = append(conditions, fmt.Sprintf("%s %s $%d", columns[i], op, paramIdx))
+		args = append(args, values[i])
+		paramIdx++
+
+		parts = append(parts, "("+strings.Join(conditions, " AND ")+")")
+	}
+
+	return strings.Join(parts, " OR "), args
+}
+
+// columnPartRegex matches individual column specifications in ORDER BY.
+// Captures: column_name [ASC|DESC]
+var columnPartRegex = regexp.MustCompile(`(?i)^\s*([a-zA-Z_][a-zA-Z0-9_.]*)\s*(ASC|DESC)?\s*$`)
+
+// OrderByInfo contains parsed ORDER BY clause information.
+type OrderByInfo struct {
+	Columns   []string
+	Ascending []bool
+}
+
+// ParseOrderBy extracts ORDER BY columns and their sort directions from a SQL query.
+// Returns nil if:
+//   - No ORDER BY clause is found
+//   - The query is too complex to safely parse (contains subqueries)
+//   - ORDER BY uses expressions we can't handle
+//
+// This function is intentionally conservative: it returns nil for complex queries
+// rather than risk incorrect parsing. Cursor pagination will be disabled for such queries.
+//
+// Handles common patterns:
+//   - ORDER BY id
+//   - ORDER BY id ASC
+//   - ORDER BY created_at DESC, id ASC
+//   - ORDER BY users.id
+func ParseOrderBy(query string) *OrderByInfo {
+	// Reject complex queries where ORDER BY parsing is unreliable
+	if isComplexQuery(query) {
+		return nil
+	}
+
+	// Find ORDER BY at depth 0, outside string literals
+	pos := findOuterKeyword(query, "order by")
+	if pos < 0 {
+		return nil
+	}
+
+	// Extract the clause after ORDER BY until LIMIT, OFFSET, or end
+	afterOrderBy := query[pos+8:] // len("order by") = 8
+	columnList := extractOrderByClause(afterOrderBy)
+	if columnList == "" {
+		return nil
+	}
+
+	parts := splitOrderByColumns(columnList)
+	if len(parts) == 0 {
+		return nil
+	}
+
+	info := &OrderByInfo{
+		Columns:   make([]string, 0, len(parts)),
+		Ascending: make([]bool, 0, len(parts)),
+	}
+
+	for _, part := range parts {
+		colMatch := columnPartRegex.FindStringSubmatch(part)
+		if len(colMatch) < 2 {
+			// Invalid column specification - skip this ORDER BY
+			return nil
+		}
+
+		column := colMatch[1]
+		ascending := true // Default is ASC
+		if len(colMatch) >= 3 && strings.EqualFold(colMatch[2], "DESC") {
+			ascending = false
+		}
+
+		info.Columns = append(info.Columns, column)
+		info.Ascending = append(info.Ascending, ascending)
+	}
+
+	return info
+}
+
+// isComplexQuery returns true if the query has complexity that makes
+// ORDER BY parsing unreliable. This includes:
+//   - Subqueries (multiple SELECT statements)
+//   - CTEs (WITH clauses)
+//
+// We intentionally disable cursor pagination for these queries rather than
+// risk incorrect parsing.
+func isComplexQuery(query string) bool {
+	lowerQuery := strings.ToLower(query)
+
+	// Multiple SELECTs indicate subqueries
+	selectCount := strings.Count(lowerQuery, "select")
+	if selectCount > 1 {
+		return true
+	}
+
+	// CTEs start with WITH (but check it's not inside a string)
+	// Simple heuristic: if query starts with "with" after trimming
+	trimmed := strings.TrimSpace(lowerQuery)
+	if strings.HasPrefix(trimmed, "with ") || strings.HasPrefix(trimmed, "with\t") || strings.HasPrefix(trimmed, "with\n") {
+		return true
+	}
+
+	return false
+}
+
+// findOuterKeyword finds a keyword at parenthesis depth 0, outside of string literals.
+// The keyword parameter should be lowercase.
+// Returns the position of the keyword, or -1 if not found.
+//
+// This properly handles:
+//   - Nested parentheses (subqueries, function calls)
+//   - Single-quoted string literals (SQL standard)
+//   - Double-quoted identifiers (some SQL dialects)
+//   - Escaped quotes within strings
+func findOuterKeyword(query string, keyword string) int {
+	lowerQuery := strings.ToLower(query)
+	keywordLen := len(keyword)
+
+	depth := 0      // Parenthesis nesting depth
+	inString := ' ' // Quote character if in string, space otherwise
+
+	for i := 0; i < len(lowerQuery); i++ {
+		ch := lowerQuery[i]
+
+		// Handle string literals
+		if inString != ' ' {
+			if ch == byte(inString) {
+				// Check for escaped quote (doubled quote in SQL)
+				if i+1 < len(lowerQuery) && lowerQuery[i+1] == byte(inString) {
+					i++ // Skip the escaped quote
+					continue
+				}
+				inString = ' ' // End of string
+			}
+			continue
+		}
+
+		// Check for start of string literal
+		if ch == '\'' || ch == '"' {
+			inString = rune(ch)
+			continue
+		}
+
+		// Track parenthesis depth
+		if ch == '(' {
+			depth++
+			continue
+		}
+		if ch == ')' {
+			depth--
+			continue
+		}
+
+		// Only match keyword at depth 0
+		if depth == 0 && i+keywordLen <= len(lowerQuery) {
+			if lowerQuery[i:i+keywordLen] == keyword {
+				// Verify word boundary before
+				if i > 0 && isWordChar(lowerQuery[i-1]) {
+					continue
+				}
+				// Verify word boundary after
+				if i+keywordLen < len(lowerQuery) && isWordChar(lowerQuery[i+keywordLen]) {
+					continue
+				}
+				return i
+			}
+		}
+	}
+
+	return -1
+}
+
+// isWordChar returns true if the byte is a word character (letter, digit, underscore)
+func isWordChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// extractOrderByClause extracts the column list from after "ORDER BY"
+// until LIMIT, OFFSET, semicolon, or end of string.
+func extractOrderByClause(afterOrderBy string) string {
+	lower := strings.ToLower(afterOrderBy)
+
+	// Find the end of the ORDER BY clause
+	// We need to find LIMIT or OFFSET at depth 0, outside strings
+	endPos := len(afterOrderBy)
+
+	depth := 0
+	inString := ' '
+
+	for i := 0; i < len(lower); i++ {
+		ch := lower[i]
+
+		// Handle string literals
+		if inString != ' ' {
+			if ch == byte(inString) {
+				if i+1 < len(lower) && lower[i+1] == byte(inString) {
+					i++
+					continue
+				}
+				inString = ' '
+			}
+			continue
+		}
+
+		if ch == '\'' || ch == '"' {
+			inString = rune(ch)
+			continue
+		}
+
+		if ch == '(' {
+			depth++
+			continue
+		}
+		if ch == ')' {
+			depth--
+			continue
+		}
+
+		if ch == ';' && depth == 0 {
+			endPos = i
+			break
+		}
+
+		// Check for LIMIT or OFFSET at depth 0
+		if depth == 0 {
+			// Check for LIMIT
+			if i+5 <= len(lower) && lower[i:i+5] == "limit" {
+				if (i == 0 || !isWordChar(lower[i-1])) && (i+5 >= len(lower) || !isWordChar(lower[i+5])) {
+					endPos = i
+					break
+				}
+			}
+			// Check for OFFSET
+			if i+6 <= len(lower) && lower[i:i+6] == "offset" {
+				if (i == 0 || !isWordChar(lower[i-1])) && (i+6 >= len(lower) || !isWordChar(lower[i+6])) {
+					endPos = i
+					break
+				}
+			}
+		}
+	}
+
+	result := strings.TrimSpace(afterOrderBy[:endPos])
+	return result
+}
+
+// splitOrderByColumns splits a comma-separated column list, respecting parentheses.
+// This handles cases like: "col1, LOWER(col2), col3"
+func splitOrderByColumns(s string) []string {
+	var result []string
+	var current strings.Builder
+	depth := 0
+
+	for _, ch := range s {
+		switch ch {
+		case '(':
+			depth++
+			current.WriteRune(ch)
+		case ')':
+			depth--
+			current.WriteRune(ch)
+		case ',':
+			if depth == 0 {
+				if str := strings.TrimSpace(current.String()); str != "" {
+					result = append(result, str)
+				}
+				current.Reset()
+			} else {
+				current.WriteRune(ch)
+			}
+		default:
+			current.WriteRune(ch)
+		}
+	}
+
+	if str := strings.TrimSpace(current.String()); str != "" {
+		result = append(result, str)
+	}
+
+	return result
+}
+
+// CreateFromRow builds a cursor from the last row of a result set.
+// Uses the ORDER BY info to extract the relevant column values.
+//
+// Parameters:
+//   - lastRow: map of column name -> value for the last row
+//   - orderBy: parsed ORDER BY information
+//
+// Returns nil if orderBy is nil or lastRow doesn't contain required columns.
+func CreateFromRow(lastRow map[string]any, orderBy *OrderByInfo) *Cursor {
+	if orderBy == nil || len(orderBy.Columns) == 0 {
+		return nil
+	}
+
+	values := make([]any, len(orderBy.Columns))
+	for i, col := range orderBy.Columns {
+		val, ok := lastRow[col]
+		if !ok {
+			// Column not found - can't create cursor
+			return nil
+		}
+		values[i] = val
+	}
+
+	return &Cursor{
+		Values:    values,
+		Columns:   orderBy.Columns,
+		Ascending: orderBy.Ascending,
+	}
+}
+
+// InjectWhereClause modifies a SQL query to include cursor-based pagination.
+// It inserts a WHERE clause (or appends to existing WHERE) before ORDER BY.
+//
+// The function re-parameterizes the WHERE clause to use appropriate
+// placeholder numbers based on existing placeholders in the query.
+//
+// Returns the modified query and the values to append to query parameters.
+// Returns the original query unchanged if cursor is nil.
+func InjectWhereClause(query string, c *Cursor) (string, []any) {
+	if c == nil || len(c.Values) == 0 {
+		return query, nil
+	}
+
+	whereClause, values := BuildWhereClause(c)
+	if whereClause == "" {
+		return query, nil
+	}
+
+	// Find the highest existing placeholder number
+	maxPlaceholder := findMaxPlaceholder(query)
+
+	// Re-number placeholders in WHERE clause
+	whereClause = renumberPlaceholders(whereClause, maxPlaceholder)
+
+	// Find ORDER BY position to insert WHERE clause before it
+	orderByIdx := findOrderByIndex(query)
+	if orderByIdx == -1 {
+		// No ORDER BY - append to end (unusual but handle gracefully)
+		if hasWhereClause(query) {
+			return query + " AND (" + whereClause + ")", values
+		}
+		return query + " WHERE " + whereClause, values
+	}
+
+	// Insert WHERE clause before ORDER BY
+	beforeOrderBy := strings.TrimRight(query[:orderByIdx], " \t\n")
+	afterOrderBy := query[orderByIdx:]
+
+	if hasWhereClause(beforeOrderBy) {
+		return beforeOrderBy + " AND (" + whereClause + ") " + afterOrderBy, values
+	}
+	return beforeOrderBy + " WHERE " + whereClause + " " + afterOrderBy, values
+}
+
+// placeholderRegex matches PostgreSQL-style $N placeholders.
+var placeholderRegex = regexp.MustCompile(`\$(\d+)`)
+
+// findMaxPlaceholder returns the highest $N placeholder number in the query.
+func findMaxPlaceholder(query string) int {
+	matches := placeholderRegex.FindAllStringSubmatch(query, -1)
+	max := 0
+	for _, m := range matches {
+		var n int
+		fmt.Sscanf(m[1], "%d", &n)
+		if n > max {
+			max = n
+		}
+	}
+	return max
+}
+
+// renumberPlaceholders adjusts $N placeholders by adding an offset.
+func renumberPlaceholders(clause string, offset int) string {
+	return placeholderRegex.ReplaceAllStringFunc(clause, func(match string) string {
+		var n int
+		fmt.Sscanf(match[1:], "%d", &n)
+		return fmt.Sprintf("$%d", n+offset)
+	})
+}
+
+// findOrderByIndex returns the position of ORDER BY in the query at depth 0.
+// Uses the state-machine approach to skip string literals and nested parentheses.
+// Returns -1 if not found.
+func findOrderByIndex(query string) int {
+	return findOuterKeyword(query, "order by")
+}
+
+// hasWhereClause checks if the query contains a WHERE clause at depth 0.
+// Uses the state-machine approach to skip string literals and nested parentheses.
+func hasWhereClause(query string) bool {
+	return findOuterKeyword(query, "where") >= 0
+}
