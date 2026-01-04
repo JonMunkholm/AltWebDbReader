@@ -1,6 +1,7 @@
 package cursor
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -94,6 +95,65 @@ func TestEncode_NilCursor(t *testing.T) {
 	result := Encode(nil)
 	if result != "" {
 		t.Errorf("Encode(nil) = %q, want empty string", result)
+	}
+}
+
+// TestEncodeDecode_LargeInt64Precision verifies that large int64 values
+// beyond float64's safe integer range (2^53) are preserved without precision loss.
+// This is critical for cursor pagination with large auto-increment IDs.
+func TestEncodeDecode_LargeInt64Precision(t *testing.T) {
+	tests := []struct {
+		name  string
+		value int64
+	}{
+		{
+			name:  "just above float64 safe integer",
+			value: 9007199254740993, // 2^53 + 1
+		},
+		{
+			name:  "large ID typical in production",
+			value: 9223372036854775807, // max int64
+		},
+		{
+			name:  "moderately large ID",
+			value: 123456789012345678,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cursor := &Cursor{
+				Values:    []any{tt.value},
+				Columns:   []string{"id"},
+				Ascending: []bool{true},
+			}
+
+			encoded := Encode(cursor)
+			if encoded == "" {
+				t.Fatal("Encode returned empty string")
+			}
+
+			decoded, err := Decode(encoded)
+			if err != nil {
+				t.Fatalf("Decode error: %v", err)
+			}
+
+			// The decoded value will be json.Number, which is a string.
+			// Verify we can convert it back to the exact int64.
+			got, ok := decoded.Values[0].(json.Number)
+			if !ok {
+				t.Fatalf("decoded value type = %T, want json.Number", decoded.Values[0])
+			}
+
+			gotInt, err := got.Int64()
+			if err != nil {
+				t.Fatalf("Int64() error: %v", err)
+			}
+
+			if gotInt != tt.value {
+				t.Errorf("value = %d, want %d (precision lost!)", gotInt, tt.value)
+			}
+		})
 	}
 }
 
@@ -599,6 +659,131 @@ func TestCreateFromRow_NilOrderBy(t *testing.T) {
 	}
 }
 
+func TestCreateFromRow_QualifiedColumnName(t *testing.T) {
+	// Result columns are keyed by label ("id"), but ORDER BY uses "t.id"
+	row := map[string]any{
+		"id":   42,
+		"name": "alice",
+	}
+	orderBy := &OrderByInfo{
+		Columns:   []string{"t.id"},
+		Ascending: []bool{true},
+	}
+
+	cursor := CreateFromRow(row, orderBy)
+
+	if cursor == nil {
+		t.Fatal("CreateFromRow returned nil for qualified column name")
+	}
+	if len(cursor.Values) != 1 || cursor.Values[0] != 42 {
+		t.Errorf("Values = %v, want [42]", cursor.Values)
+	}
+	// Cursor should preserve the original qualified column name for WHERE clause
+	if len(cursor.Columns) != 1 || cursor.Columns[0] != "t.id" {
+		t.Errorf("Columns = %v, want [t.id]", cursor.Columns)
+	}
+}
+
+func TestCreateFromRow_MultipleQualifiedColumns(t *testing.T) {
+	// Simulates: SELECT u.id, u.name FROM users u ORDER BY u.name DESC, u.id ASC
+	row := map[string]any{
+		"id":   100,
+		"name": "zara",
+	}
+	orderBy := &OrderByInfo{
+		Columns:   []string{"u.name", "u.id"},
+		Ascending: []bool{false, true},
+	}
+
+	cursor := CreateFromRow(row, orderBy)
+
+	if cursor == nil {
+		t.Fatal("CreateFromRow returned nil")
+	}
+	if len(cursor.Values) != 2 {
+		t.Fatalf("Values length = %d, want 2", len(cursor.Values))
+	}
+	if cursor.Values[0] != "zara" {
+		t.Errorf("Values[0] = %v, want zara", cursor.Values[0])
+	}
+	if cursor.Values[1] != 100 {
+		t.Errorf("Values[1] = %v, want 100", cursor.Values[1])
+	}
+	// Verify qualified names are preserved
+	if cursor.Columns[0] != "u.name" || cursor.Columns[1] != "u.id" {
+		t.Errorf("Columns = %v, want [u.name, u.id]", cursor.Columns)
+	}
+}
+
+func TestCreateFromRow_MixedQualifiedAndUnqualified(t *testing.T) {
+	// Some columns qualified, some not
+	row := map[string]any{
+		"id":         42,
+		"created_at": "2024-01-15",
+	}
+	orderBy := &OrderByInfo{
+		Columns:   []string{"t.created_at", "id"},
+		Ascending: []bool{false, true},
+	}
+
+	cursor := CreateFromRow(row, orderBy)
+
+	if cursor == nil {
+		t.Fatal("CreateFromRow returned nil")
+	}
+	if cursor.Values[0] != "2024-01-15" || cursor.Values[1] != 42 {
+		t.Errorf("Values = %v, want [2024-01-15, 42]", cursor.Values)
+	}
+}
+
+func TestCreateFromRow_SchemaQualifiedColumn(t *testing.T) {
+	// Schema-qualified: schema.table.column -> column
+	row := map[string]any{
+		"id": 99,
+	}
+	orderBy := &OrderByInfo{
+		Columns:   []string{"public.users.id"},
+		Ascending: []bool{true},
+	}
+
+	cursor := CreateFromRow(row, orderBy)
+
+	if cursor == nil {
+		t.Fatal("CreateFromRow returned nil for schema-qualified column")
+	}
+	if cursor.Values[0] != 99 {
+		t.Errorf("Values[0] = %v, want 99", cursor.Values[0])
+	}
+}
+
+// =============================================================================
+// normalizeColumnName Tests
+// =============================================================================
+
+func TestNormalizeColumnName(t *testing.T) {
+	tests := []struct {
+		input    string
+		expected string
+	}{
+		{"id", "id"},
+		{"t.id", "id"},
+		{"users.id", "id"},
+		{"u.created_at", "created_at"},
+		{"public.users.id", "id"},
+		{"schema.table.column", "column"},
+		{"", ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			result := normalizeColumnName(tt.input)
+			if result != tt.expected {
+				t.Errorf("normalizeColumnName(%q) = %q, want %q", tt.input, result, tt.expected)
+			}
+		})
+	}
+}
+
 // =============================================================================
 // splitOrderByColumns Tests
 // =============================================================================
@@ -962,6 +1147,100 @@ func TestFindOuterKeyword(t *testing.T) {
 			keyword:  "order by",
 			expected: 22, // should not match "orderby"
 		},
+		// Line comment tests
+		{
+			name:     "ORDER BY in line comment - should skip",
+			query:    "SELECT * FROM t -- ORDER BY commented_out\nORDER BY id",
+			keyword:  "order by",
+			expected: 42, // position of real ORDER BY after newline
+		},
+		{
+			name:     "line comment at end - should find keyword before",
+			query:    "SELECT * FROM t ORDER BY id -- comment",
+			keyword:  "order by",
+			expected: 16,
+		},
+		{
+			name:     "WHERE in line comment - should skip",
+			query:    "SELECT * FROM t -- WHERE ignored\nWHERE id = 1",
+			keyword:  "where",
+			expected: 33, // position of real WHERE after newline
+		},
+		// Block comment tests
+		{
+			name:     "ORDER BY in block comment - should skip",
+			query:    "SELECT * FROM t /* ORDER BY commented */ ORDER BY id",
+			keyword:  "order by",
+			expected: 41, // position of real ORDER BY after comment
+		},
+		{
+			name:     "multiline block comment",
+			query:    "SELECT * FROM t /* ORDER BY\ncommented\nout */ ORDER BY id",
+			keyword:  "order by",
+			expected: 45, // position after the closing */
+		},
+		{
+			name:     "block comment in middle of query",
+			query:    "SELECT /* comment */ * FROM t ORDER BY id",
+			keyword:  "order by",
+			expected: 30,
+		},
+		{
+			name:     "nested-looking block comment",
+			query:    "SELECT * FROM t /* ORDER /* BY */ ORDER BY id",
+			keyword:  "order by",
+			expected: 34, // after first */ closes the comment
+		},
+		// Dollar-quoted string tests (PostgreSQL)
+		{
+			name:     "ORDER BY in empty dollar quote - should skip",
+			query:    "SELECT * FROM t WHERE body = $$ORDER BY inside$$ ORDER BY id",
+			keyword:  "order by",
+			expected: 49, // position of real ORDER BY after $$
+		},
+		{
+			name:     "ORDER BY in tagged dollar quote - should skip",
+			query:    "SELECT * FROM t WHERE body = $tag$ORDER BY inside$tag$ ORDER BY id",
+			keyword:  "order by",
+			expected: 55, // position of real ORDER BY after $tag$
+		},
+		{
+			name:     "dollar quote with function body",
+			query:    "SELECT $func$ SELECT * FROM t ORDER BY x $func$ AS query ORDER BY id",
+			keyword:  "order by",
+			expected: 57, // position of outer ORDER BY
+		},
+		{
+			name:     "mismatched dollar tags are not quotes",
+			query:    "SELECT * FROM t WHERE $1 = 1 ORDER BY id",
+			keyword:  "order by",
+			expected: 29, // $1 is a placeholder, not a dollar quote
+		},
+		{
+			name:     "dollar in arithmetic is not quote",
+			query:    "SELECT price * $1 FROM t ORDER BY id",
+			keyword:  "order by",
+			expected: 25,
+		},
+		// Combined tests
+		{
+			name:     "comment inside dollar quote",
+			query:    "SELECT $$-- not a comment$$ AS x ORDER BY id",
+			keyword:  "order by",
+			expected: 33,
+		},
+		{
+			name:     "dollar quote inside comment",
+			query:    "SELECT /* $$ */ * FROM t ORDER BY id",
+			keyword:  "order by",
+			expected: 25,
+		},
+		{
+			name:     "real world: function with ORDER BY in body",
+			query:    "SELECT id, $body$SELECT * FROM users ORDER BY name$body$ AS query FROM t ORDER BY id",
+			keyword:  "order by",
+			expected: 73,
+		},
 	}
 
 	for _, tt := range tests {
@@ -969,6 +1248,131 @@ func TestFindOuterKeyword(t *testing.T) {
 			result := findOuterKeyword(tt.query, tt.keyword)
 			if result != tt.expected {
 				t.Errorf("findOuterKeyword(%q, %q) = %d, want %d", tt.query, tt.keyword, result, tt.expected)
+			}
+		})
+	}
+}
+
+// =============================================================================
+// Dollar Quote Helper Tests
+// =============================================================================
+
+func TestExtractDollarTag(t *testing.T) {
+	tests := []struct {
+		name       string
+		query      string
+		pos        int
+		wantTag    string
+		wantEndPos int
+	}{
+		{
+			name:       "empty tag $$",
+			query:      "$$content$$",
+			pos:        0,
+			wantTag:    "",
+			wantEndPos: 1,
+		},
+		{
+			name:       "simple tag $foo$",
+			query:      "$foo$content$foo$",
+			pos:        0,
+			wantTag:    "foo",
+			wantEndPos: 4,
+		},
+		{
+			name:       "tag with numbers $a1$",
+			query:      "$a1$content$a1$",
+			pos:        0,
+			wantTag:    "a1",
+			wantEndPos: 3,
+		},
+		{
+			name:       "tag with underscore $_tag_$",
+			query:      "$_tag_$content$_tag_$",
+			pos:        0,
+			wantTag:    "_tag_",
+			wantEndPos: 6,
+		},
+		{
+			name:       "not a dollar quote - single $",
+			query:      "$1 + $2",
+			pos:        0,
+			wantTag:    "",
+			wantEndPos: 0,
+		},
+		{
+			name:       "not a dollar quote - invalid char",
+			query:      "$foo-bar$",
+			pos:        0,
+			wantTag:    "",
+			wantEndPos: 0,
+		},
+		{
+			name:       "dollar quote in middle",
+			query:      "SELECT $$test$$",
+			pos:        7,
+			wantTag:    "",
+			wantEndPos: 8,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tag, endPos := extractDollarTag(tt.query, tt.pos)
+			if tag != tt.wantTag {
+				t.Errorf("tag = %q, want %q", tag, tt.wantTag)
+			}
+			if endPos != tt.wantEndPos {
+				t.Errorf("endPos = %d, want %d", endPos, tt.wantEndPos)
+			}
+		})
+	}
+}
+
+func TestMatchesDollarTag(t *testing.T) {
+	tests := []struct {
+		name   string
+		query  string
+		pos    int
+		tag    string
+		expect bool
+	}{
+		{
+			name:   "empty tag matches",
+			query:  "content$$more",
+			pos:    7,
+			tag:    "",
+			expect: true,
+		},
+		{
+			name:   "named tag matches",
+			query:  "content$foo$more",
+			pos:    7,
+			tag:    "foo",
+			expect: true,
+		},
+		{
+			name:   "wrong tag no match",
+			query:  "content$bar$more",
+			pos:    7,
+			tag:    "foo",
+			expect: false,
+		},
+		{
+			name:   "partial tag no match",
+			query:  "content$fo$more",
+			pos:    7,
+			tag:    "foo",
+			expect: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := matchesDollarTag(tt.query, tt.pos, tt.tag)
+			if result != tt.expect {
+				t.Errorf("matchesDollarTag(%q, %d, %q) = %v, want %v",
+					tt.query, tt.pos, tt.tag, result, tt.expect)
 			}
 		})
 	}
@@ -1015,6 +1419,42 @@ func TestIsComplexQuery(t *testing.T) {
 			query:   "WITH\tcte AS (SELECT 1) SELECT * FROM cte",
 			complex: true,
 		},
+		// False positive tests - these should NOT be marked as complex
+		{
+			name:    "table name contains select - user_selection",
+			query:   "SELECT * FROM user_selection ORDER BY id",
+			complex: false,
+		},
+		{
+			name:    "column name contains select - selection_type",
+			query:   "SELECT selection_type FROM users ORDER BY id",
+			complex: false,
+		},
+		{
+			name:    "string literal contains select",
+			query:   "SELECT * FROM users WHERE status = 'select' ORDER BY id",
+			complex: false,
+		},
+		{
+			name:    "double-quoted identifier contains select",
+			query:   `SELECT * FROM users WHERE "select" = 1 ORDER BY id`,
+			complex: false,
+		},
+		{
+			name:    "multiple table names with select substring",
+			query:   "SELECT * FROM user_selection us JOIN preselection p ON us.id = p.id ORDER BY us.id",
+			complex: false,
+		},
+		{
+			name:    "select in function argument string",
+			query:   "SELECT * FROM users WHERE description LIKE '%select%' ORDER BY id",
+			complex: false,
+		},
+		{
+			name:    "column alias contains select",
+			query:   "SELECT id AS selection_id FROM users ORDER BY id",
+			complex: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1022,6 +1462,97 @@ func TestIsComplexQuery(t *testing.T) {
 			result := isComplexQuery(tt.query)
 			if result != tt.complex {
 				t.Errorf("isComplexQuery(%q) = %v, want %v", tt.query, result, tt.complex)
+			}
+		})
+	}
+}
+
+func TestCountKeyword(t *testing.T) {
+	tests := []struct {
+		name     string
+		query    string
+		keyword  string
+		expected int
+	}{
+		{
+			name:     "single SELECT",
+			query:    "SELECT * FROM users",
+			keyword:  "select",
+			expected: 1,
+		},
+		{
+			name:     "two SELECTs - subquery",
+			query:    "SELECT * FROM (SELECT * FROM t) sub",
+			keyword:  "select",
+			expected: 2,
+		},
+		{
+			name:     "SELECT in table name - should not count",
+			query:    "SELECT * FROM user_selection",
+			keyword:  "select",
+			expected: 1,
+		},
+		{
+			name:     "SELECT in column name - should not count",
+			query:    "SELECT selection_type FROM users",
+			keyword:  "select",
+			expected: 1,
+		},
+		{
+			name:     "SELECT in string literal - should not count",
+			query:    "SELECT * FROM users WHERE status = 'select'",
+			keyword:  "select",
+			expected: 1,
+		},
+		{
+			name:     "SELECT in double-quoted identifier - should not count",
+			query:    `SELECT * FROM users WHERE "select" = 1`,
+			keyword:  "select",
+			expected: 1,
+		},
+		{
+			name:     "multiple table names with select substring",
+			query:    "SELECT * FROM user_selection JOIN preselection ON 1=1",
+			keyword:  "select",
+			expected: 1,
+		},
+		{
+			name:     "real subquery with false positive table name",
+			query:    "SELECT * FROM user_selection WHERE id IN (SELECT id FROM other)",
+			keyword:  "select",
+			expected: 2,
+		},
+		{
+			name:     "escaped quote in string with select",
+			query:    "SELECT * FROM t WHERE x = 'it''s a select statement'",
+			keyword:  "select",
+			expected: 1,
+		},
+		{
+			name:     "no SELECT keyword",
+			query:    "INSERT INTO users VALUES (1)",
+			keyword:  "select",
+			expected: 0,
+		},
+		{
+			name:     "SELECT at end with word boundary",
+			query:    "SELECT * FROM deselect",
+			keyword:  "select",
+			expected: 1,
+		},
+		{
+			name:     "SELECTALL - should not match",
+			query:    "SELECTALL FROM users",
+			keyword:  "select",
+			expected: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := countKeyword(tt.query, tt.keyword)
+			if result != tt.expected {
+				t.Errorf("countKeyword(%q, %q) = %d, want %d", tt.query, tt.keyword, result, tt.expected)
 			}
 		})
 	}

@@ -63,6 +63,11 @@ func Encode(c *Cursor) string {
 
 // Decode parses a base64-encoded cursor string.
 // Returns an error if the cursor is malformed or invalid.
+//
+// Uses json.Decoder with UseNumber() to preserve precision for large integers.
+// Without this, JSON unmarshals integers into float64 for any types,
+// which loses precision for int64 values > 2^53 (~9 quadrillion).
+// This would cause cursor pagination to skip or duplicate rows.
 func Decode(s string) (*Cursor, error) {
 	if s == "" {
 		return nil, nil
@@ -73,8 +78,13 @@ func Decode(s string) (*Cursor, error) {
 		return nil, ErrInvalidCursor
 	}
 
+	// Use Decoder with UseNumber to preserve numeric precision.
+	// Numbers are decoded as json.Number (a string), not float64.
+	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	decoder.UseNumber()
+
 	var c Cursor
-	if err := json.Unmarshal(data, &c); err != nil {
+	if err := decoder.Decode(&c); err != nil {
 		return nil, ErrInvalidCursor
 	}
 
@@ -291,17 +301,16 @@ func ParseOrderBy(query string) *OrderByInfo {
 // We intentionally disable cursor pagination for these queries rather than
 // risk incorrect parsing.
 func isComplexQuery(query string) bool {
-	lowerQuery := strings.ToLower(query)
-
-	// Multiple SELECTs indicate subqueries
-	selectCount := strings.Count(lowerQuery, "select")
+	// Multiple SELECTs indicate subqueries.
+	// Use lexical counting to avoid false positives from table/column names
+	// like "user_selection" or string literals like "WHERE status = 'select'"
+	selectCount := countKeyword(query, "select")
 	if selectCount > 1 {
 		return true
 	}
 
-	// CTEs start with WITH (but check it's not inside a string)
-	// Simple heuristic: if query starts with "with" after trimming
-	trimmed := strings.TrimSpace(lowerQuery)
+	// CTEs start with WITH - check using lexical parsing
+	trimmed := strings.TrimSpace(strings.ToLower(query))
 	if strings.HasPrefix(trimmed, "with ") || strings.HasPrefix(trimmed, "with\t") || strings.HasPrefix(trimmed, "with\n") {
 		return true
 	}
@@ -309,20 +318,20 @@ func isComplexQuery(query string) bool {
 	return false
 }
 
-// findOuterKeyword finds a keyword at parenthesis depth 0, outside of string literals.
-// The keyword parameter should be lowercase.
-// Returns the position of the keyword, or -1 if not found.
+// countKeyword counts occurrences of a keyword outside of string literals,
+// respecting word boundaries. This counts keywords at any parenthesis depth,
+// which is needed for detecting subqueries.
 //
-// This properly handles:
-//   - Nested parentheses (subqueries, function calls)
-//   - Single-quoted string literals (SQL standard)
-//   - Double-quoted identifiers (some SQL dialects)
-//   - Escaped quotes within strings
-func findOuterKeyword(query string, keyword string) int {
+// This avoids false positives from:
+//   - Substrings in identifiers: "user_selection" does not contain SELECT
+//   - String literals: WHERE status = 'select' does not count as SELECT
+//
+// The keyword parameter should be lowercase.
+func countKeyword(query string, keyword string) int {
 	lowerQuery := strings.ToLower(query)
 	keywordLen := len(keyword)
+	count := 0
 
-	depth := 0      // Parenthesis nesting depth
 	inString := ' ' // Quote character if in string, space otherwise
 
 	for i := 0; i < len(lowerQuery); i++ {
@@ -347,14 +356,140 @@ func findOuterKeyword(query string, keyword string) int {
 			continue
 		}
 
-		// Track parenthesis depth
-		if ch == '(' {
-			depth++
+		// Match keyword with word boundary checks
+		if i+keywordLen <= len(lowerQuery) && lowerQuery[i:i+keywordLen] == keyword {
+			// Verify word boundary before
+			if i > 0 && isWordChar(lowerQuery[i-1]) {
+				continue
+			}
+			// Verify word boundary after
+			if i+keywordLen < len(lowerQuery) && isWordChar(lowerQuery[i+keywordLen]) {
+				continue
+			}
+			count++
+		}
+	}
+
+	return count
+}
+
+// findOuterKeyword finds a keyword at parenthesis depth 0, outside of string literals.
+// The keyword parameter should be lowercase.
+// Returns the position of the keyword, or -1 if not found.
+//
+// This properly handles:
+//   - Nested parentheses (subqueries, function calls)
+//   - Single-quoted string literals (SQL standard)
+//   - Double-quoted identifiers (some SQL dialects)
+//   - Escaped quotes within strings
+//   - SQL line comments (-- to end of line)
+//   - SQL block comments (/* ... */)
+//   - PostgreSQL dollar-quoted strings ($tag$...$tag$)
+func findOuterKeyword(query string, keyword string) int {
+	lowerQuery := strings.ToLower(query)
+	keywordLen := len(keyword)
+
+	// Track lexical context to avoid matching keywords inside strings/comments
+	depth := 0              // Parenthesis depth
+	inString := false       // Inside single-quoted string literal
+	inIdent := false        // Inside double-quoted identifier
+	inLineComment := false  // Inside -- comment
+	inBlockComment := false // Inside /* */ comment
+	inDollarQuote := false  // Inside PostgreSQL $tag$...$tag$ string
+	dollarTag := ""         // The tag between $ delimiters
+
+	for i := 0; i < len(query); i++ {
+		c := query[i]
+
+		// Handle line comment state
+		if inLineComment {
+			if c == '\n' {
+				inLineComment = false
+			}
 			continue
 		}
-		if ch == ')' {
-			depth--
+
+		// Handle block comment state
+		if inBlockComment {
+			if c == '*' && i+1 < len(query) && query[i+1] == '/' {
+				inBlockComment = false
+				i++ // Skip the closing /
+			}
 			continue
+		}
+
+		// Handle single-quoted string state
+		if inString {
+			if c == '\'' {
+				// Check for escaped quote '' (SQL standard escape)
+				if i+1 < len(query) && query[i+1] == '\'' {
+					i++ // Skip escaped quote
+				} else {
+					inString = false
+				}
+			}
+			continue
+		}
+
+		// Handle double-quoted identifier state
+		if inIdent {
+			if c == '"' {
+				// Check for escaped quote "" (SQL standard escape)
+				if i+1 < len(query) && query[i+1] == '"' {
+					i++ // Skip escaped quote
+				} else {
+					inIdent = false
+				}
+			}
+			continue
+		}
+
+		// Handle PostgreSQL dollar-quoted string state
+		if inDollarQuote {
+			if c == '$' && matchesDollarTag(query, i, dollarTag) {
+				inDollarQuote = false
+				i += len(dollarTag) + 1 // Skip past $tag$
+			}
+			continue
+		}
+
+		// Check for dollar quote start (PostgreSQL $tag$...$tag$ strings)
+		if c == '$' {
+			tag, end := extractDollarTag(query, i)
+			if end > i {
+				inDollarQuote = true
+				dollarTag = tag
+				i = end // After loop increment, we'll be past the opening $tag$
+				continue
+			}
+		}
+
+		// State transitions from normal parsing mode
+		switch c {
+		case '\'':
+			inString = true
+			continue
+		case '"':
+			inIdent = true
+			continue
+		case '-':
+			if i+1 < len(query) && query[i+1] == '-' {
+				inLineComment = true
+				i++ // Skip second -
+				continue
+			}
+		case '/':
+			if i+1 < len(query) && query[i+1] == '*' {
+				inBlockComment = true
+				i++ // Skip *
+				continue
+			}
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
 		}
 
 		// Only match keyword at depth 0
@@ -374,6 +509,48 @@ func findOuterKeyword(query string, keyword string) int {
 	}
 
 	return -1
+}
+
+// extractDollarTag extracts a PostgreSQL dollar quote delimiter starting at pos.
+// Returns the tag (between the $s) and the position of the closing $.
+// If no valid dollar quote delimiter is found, returns ("", pos).
+//
+// Dollar quote format: $tag$ where tag is empty or [a-zA-Z0-9_]+
+// Examples: $$ (empty tag), $foo$, $a1_b2$
+func extractDollarTag(query string, pos int) (tag string, endPos int) {
+	if pos >= len(query) || query[pos] != '$' {
+		return "", pos
+	}
+
+	end := pos + 1
+	for end < len(query) {
+		c := query[end]
+		if c == '$' {
+			// Found closing $ - valid dollar quote delimiter
+			return query[pos+1 : end], end
+		}
+		if !isDollarTagChar(c) {
+			// Invalid tag character - not a dollar quote
+			return "", pos
+		}
+		end++
+	}
+	return "", pos // No closing $ found
+}
+
+// isDollarTagChar returns true if c is valid in a dollar quote tag.
+// Tags can contain letters, digits, and underscores.
+func isDollarTagChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') ||
+		(c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9') ||
+		c == '_'
+}
+
+// matchesDollarTag checks if query[pos:] starts with $tag$ (the closing delimiter).
+func matchesDollarTag(query string, pos int, tag string) bool {
+	expected := "$" + tag + "$"
+	return strings.HasPrefix(query[pos:], expected)
 }
 
 // isWordChar returns true if the byte is a word character (letter, digit, underscore)
@@ -486,6 +663,22 @@ func splitOrderByColumns(s string) []string {
 	return result
 }
 
+// normalizeColumnName strips table/schema qualifiers from a column name.
+// This handles the mismatch between ORDER BY columns (which may be qualified
+// like "t.id" or "schema.table.col") and result column labels (which are
+// typically just the base column name like "id").
+//
+// Examples:
+//   - "t.id" -> "id"
+//   - "schema.table.col" -> "col"
+//   - "id" -> "id"
+func normalizeColumnName(col string) string {
+	if lastDot := strings.LastIndex(col, "."); lastDot >= 0 {
+		return col[lastDot+1:]
+	}
+	return col
+}
+
 // CreateFromRow builds a cursor from the last row of a result set.
 // Uses the ORDER BY info to extract the relevant column values.
 //
@@ -494,6 +687,11 @@ func splitOrderByColumns(s string) []string {
 //   - orderBy: parsed ORDER BY information
 //
 // Returns nil if orderBy is nil or lastRow doesn't contain required columns.
+//
+// Note: This function handles qualified column names (e.g., "t.id") by
+// falling back to the unqualified name ("id") when looking up values in lastRow.
+// The cursor still stores the original qualified column name for WHERE clause
+// generation, ensuring compatibility with the original query.
 func CreateFromRow(lastRow map[string]any, orderBy *OrderByInfo) *Cursor {
 	if orderBy == nil || len(orderBy.Columns) == 0 {
 		return nil
@@ -503,8 +701,14 @@ func CreateFromRow(lastRow map[string]any, orderBy *OrderByInfo) *Cursor {
 	for i, col := range orderBy.Columns {
 		val, ok := lastRow[col]
 		if !ok {
-			// Column not found - can't create cursor
-			return nil
+			// Try normalized column name (strip table/schema qualifiers)
+			// ORDER BY might use "t.id" but result columns are keyed by "id"
+			normalizedCol := normalizeColumnName(col)
+			val, ok = lastRow[normalizedCol]
+			if !ok {
+				// Column not found - can't create cursor
+				return nil
+			}
 		}
 		values[i] = val
 	}

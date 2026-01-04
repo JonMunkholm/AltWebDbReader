@@ -52,6 +52,11 @@ var (
 	// ErrSystemTableAccess indicates an attempt to access sensitive PostgreSQL
 	// system tables that could expose credentials, configuration, or session data.
 	ErrSystemTableAccess = fmt.Errorf("access to system tables containing sensitive data is not permitted")
+
+	// ErrMultipleStatements indicates the query contains multiple SQL statements.
+	// This prevents attacks like "SELECT 1; SET work_mem = '1GB'" which could
+	// modify session state even in read-only transactions.
+	ErrMultipleStatements = fmt.Errorf("multiple SQL statements are not permitted")
 )
 
 // dangerousKeywords matches SQL statements that could modify data or schema.
@@ -72,12 +77,184 @@ var sensitiveSystemTables = regexp.MustCompile(`(?i)\b(pg_catalog\s*\.\s*)?(pg_s
 // These views reveal database permissions which could aid privilege escalation attacks.
 var sensitiveInfoSchemaViews = regexp.MustCompile(`(?i)\binformation_schema\s*\.\s*(role_table_grants|table_privileges|role_column_grants|column_privileges|role_usage_grants|routine_privileges|applicable_roles|enabled_roles|administrable_role_authorizations)\b`)
 
+// containsMultipleStatements detects semicolons at the statement level.
+// It returns true if a semicolon is found outside of strings and comments
+// that is followed by non-whitespace characters.
+//
+// This parser handles:
+//   - Single-quoted strings: 'text' (with '' escape)
+//   - Double-quoted identifiers: "column" (with "" escape)
+//   - Dollar-quoted strings: $$text$$ or $tag$text$tag$
+//   - Line comments: -- to end of line
+//   - Block comments: /* */ (with nesting)
+func containsMultipleStatements(query string) bool {
+	runes := []rune(query)
+	n := len(runes)
+
+	inSingleQuote := false
+	inDoubleQuote := false
+	inDollarQuote := false
+	dollarTag := ""
+	inLineComment := false
+	inBlockComment := false
+	blockCommentDepth := 0
+
+	for i := 0; i < n; i++ {
+		ch := runes[i]
+
+		// Handle line comments
+		if inLineComment {
+			if ch == '\n' {
+				inLineComment = false
+			}
+			continue
+		}
+
+		// Handle block comments (with nesting)
+		if inBlockComment {
+			if i+1 < n && ch == '*' && runes[i+1] == '/' {
+				blockCommentDepth--
+				if blockCommentDepth == 0 {
+					inBlockComment = false
+				}
+				i++
+			} else if i+1 < n && ch == '/' && runes[i+1] == '*' {
+				blockCommentDepth++
+				i++
+			}
+			continue
+		}
+
+		// Handle dollar-quoted strings
+		if inDollarQuote {
+			if ch == '$' {
+				tagEnd := findDollarTagEnd(runes, i)
+				if tagEnd > i {
+					foundTag := string(runes[i : tagEnd+1])
+					if foundTag == dollarTag {
+						inDollarQuote = false
+						dollarTag = ""
+						i = tagEnd
+					}
+				}
+			}
+			continue
+		}
+
+		// Handle single-quoted strings
+		if inSingleQuote {
+			if ch == '\'' {
+				if i+1 < n && runes[i+1] == '\'' {
+					i++ // Skip escaped quote
+				} else {
+					inSingleQuote = false
+				}
+			}
+			continue
+		}
+
+		// Handle double-quoted identifiers
+		if inDoubleQuote {
+			if ch == '"' {
+				if i+1 < n && runes[i+1] == '"' {
+					i++ // Skip escaped quote
+				} else {
+					inDoubleQuote = false
+				}
+			}
+			continue
+		}
+
+		// Not in any quote or comment - look for special sequences
+
+		// Check for line comment start
+		if ch == '-' && i+1 < n && runes[i+1] == '-' {
+			inLineComment = true
+			i++
+			continue
+		}
+
+		// Check for block comment start
+		if ch == '/' && i+1 < n && runes[i+1] == '*' {
+			inBlockComment = true
+			blockCommentDepth = 1
+			i++
+			continue
+		}
+
+		// Check for dollar-quoted string start
+		if ch == '$' {
+			tagEnd := findDollarTagEnd(runes, i)
+			if tagEnd > i {
+				dollarTag = string(runes[i : tagEnd+1])
+				inDollarQuote = true
+				i = tagEnd
+				continue
+			}
+		}
+
+		// Check for single-quoted string start
+		if ch == '\'' {
+			inSingleQuote = true
+			continue
+		}
+
+		// Check for double-quoted identifier start
+		if ch == '"' {
+			inDoubleQuote = true
+			continue
+		}
+
+		// Check for semicolon - potential statement separator
+		if ch == ';' {
+			// Check if followed by non-whitespace
+			for j := i + 1; j < n; j++ {
+				c := runes[j]
+				if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+					continue
+				}
+				// Found non-whitespace after semicolon
+				return true
+			}
+			// Semicolon only followed by whitespace (trailing semicolon is OK)
+			return false
+		}
+	}
+
+	return false
+}
+
+// findDollarTagEnd finds the end of a dollar tag starting at position i.
+// Returns the index of the closing $ or i if no valid tag found.
+// Dollar tags are: $$ or $tag$ where tag is [A-Za-z0-9_]*
+func findDollarTagEnd(runes []rune, i int) int {
+	n := len(runes)
+	if i >= n || runes[i] != '$' {
+		return i
+	}
+
+	for j := i + 1; j < n; j++ {
+		ch := runes[j]
+		if ch == '$' {
+			return j
+		}
+		// Valid tag characters: alphanumeric and underscore
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+			(ch >= '0' && ch <= '9') || ch == '_') {
+			return i
+		}
+	}
+
+	return i
+}
+
 // Validate checks that a raw SQL string is a valid SELECT or CTE query.
 // It returns the trimmed query on success, or an error describing the problem.
 //
 // Validation rules:
 //   - Query must not be empty
 //   - Query must start with SELECT or WITH (case-insensitive)
+//   - Query must not contain multiple statements (semicolon followed by non-whitespace)
 //   - Query must not contain dangerous keywords (INSERT, UPDATE, DELETE, etc.)
 //   - Query must not access sensitive system tables (pg_shadow, pg_authid, pg_settings, etc.)
 //
@@ -93,6 +270,11 @@ func Validate(raw string) (string, error) {
 	lower := strings.ToLower(query)
 	if !strings.HasPrefix(lower, "select") && !strings.HasPrefix(lower, "with") {
 		return "", ErrNotSelectQuery
+	}
+
+	// Reject multiple statements (semicolon followed by non-whitespace)
+	if containsMultipleStatements(query) {
+		return "", ErrMultipleStatements
 	}
 
 	// Secondary defense: reject queries with dangerous keywords anywhere

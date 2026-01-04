@@ -159,7 +159,7 @@ func TestValidate_InvalidQueries(t *testing.T) {
 		{
 			name:        "SELECT with DROP in comment trick attempt",
 			input:       "SELECT * FROM users; DROP TABLE users; --",
-			expectedErr: ErrDangerousKeyword,
+			expectedErr: ErrMultipleStatements,
 		},
 
 		// Additional dangerous keywords
@@ -171,12 +171,12 @@ func TestValidate_InvalidQueries(t *testing.T) {
 		{
 			name:        "EXECUTE statement",
 			input:       "SELECT * FROM users; EXECUTE 'DROP TABLE users'",
-			expectedErr: ErrDangerousKeyword,
+			expectedErr: ErrMultipleStatements,
 		},
 		{
 			name:        "COPY statement",
 			input:       "SELECT * FROM users; COPY users TO '/tmp/leak.csv'",
-			expectedErr: ErrDangerousKeyword,
+			expectedErr: ErrMultipleStatements,
 		},
 	}
 
@@ -445,7 +445,7 @@ func TestResult_Columns_Multiple(t *testing.T) {
 
 func TestErrors_AreDistinct(t *testing.T) {
 	// Ensure our sentinel errors are distinguishable
-	errors := []error{ErrEmptyQuery, ErrNotSelectQuery, ErrDangerousKeyword, ErrSystemTableAccess}
+	errors := []error{ErrEmptyQuery, ErrNotSelectQuery, ErrDangerousKeyword, ErrSystemTableAccess, ErrMultipleStatements}
 	for i, err1 := range errors {
 		for j, err2 := range errors {
 			if i != j && err1 == err2 {
@@ -456,7 +456,7 @@ func TestErrors_AreDistinct(t *testing.T) {
 }
 
 func TestErrors_HaveMessages(t *testing.T) {
-	errors := []error{ErrEmptyQuery, ErrNotSelectQuery, ErrDangerousKeyword, ErrSystemTableAccess}
+	errors := []error{ErrEmptyQuery, ErrNotSelectQuery, ErrDangerousKeyword, ErrSystemTableAccess, ErrMultipleStatements}
 	for _, err := range errors {
 		if err.Error() == "" {
 			t.Errorf("error %v should have a non-empty message", err)
@@ -797,12 +797,12 @@ func TestValidate_DangerousKeywordVariations(t *testing.T) {
 			input: "WITH d AS (DeLeTe FROM users RETURNING *) SELECT * FROM d",
 		},
 		{
-			name:  "REVOKE keyword",
-			input: "SELECT * FROM users; REVOKE ALL ON users FROM public",
+			name:  "REVOKE keyword in subquery",
+			input: "SELECT REVOKE FROM users",
 		},
 		{
-			name:  "lowercase revoke",
-			input: "select * from users; revoke all on users from public",
+			name:  "lowercase revoke in CTE",
+			input: "with r as (select revoke from t) select * from r",
 		},
 	}
 
@@ -825,20 +825,104 @@ func TestValidate_MultipleStatements(t *testing.T) {
 		input       string
 		expectedErr error
 	}{
+		// Multiple statements - all should be rejected
 		{
 			name:        "SELECT followed by DROP",
 			input:       "SELECT * FROM users; DROP TABLE users",
-			expectedErr: ErrDangerousKeyword,
+			expectedErr: ErrMultipleStatements,
 		},
 		{
 			name:        "SELECT followed by INSERT",
 			input:       "SELECT 1; INSERT INTO users VALUES (1)",
-			expectedErr: ErrDangerousKeyword,
+			expectedErr: ErrMultipleStatements,
 		},
 		{
-			name:        "multiple SELECTs without dangerous keywords",
+			name:        "multiple SELECTs",
 			input:       "SELECT 1; SELECT 2",
-			expectedErr: nil, // Multiple SELECT statements are allowed (though DB may reject)
+			expectedErr: ErrMultipleStatements,
+		},
+		{
+			name:        "SELECT followed by SET",
+			input:       "SELECT 1; SET work_mem = '1GB'",
+			expectedErr: ErrMultipleStatements,
+		},
+		{
+			name:        "SELECT followed by SHOW",
+			input:       "SELECT 1; SHOW server_version",
+			expectedErr: ErrMultipleStatements,
+		},
+
+		// Semicolons inside strings - should be allowed
+		{
+			name:        "semicolon in single-quoted string",
+			input:       "SELECT ';' FROM t",
+			expectedErr: nil,
+		},
+		{
+			name:        "semicolon in double-quoted identifier",
+			input:       `SELECT "col;name" FROM t`,
+			expectedErr: nil,
+		},
+		{
+			name:        "semicolon in dollar-quoted string",
+			input:       "SELECT $$a;b$$ FROM t",
+			expectedErr: nil,
+		},
+		{
+			name:        "semicolon in tagged dollar-quote",
+			input:       "SELECT $tag$a;b$tag$ FROM t",
+			expectedErr: nil,
+		},
+		{
+			name:        "multiple semicolons in string",
+			input:       "SELECT ';;;' FROM t",
+			expectedErr: nil,
+		},
+
+		// Semicolons inside comments - should be allowed
+		{
+			name:        "semicolon in line comment",
+			input:       "SELECT 1 -- ; this is a comment\nFROM t",
+			expectedErr: nil,
+		},
+		{
+			name:        "semicolon in block comment",
+			input:       "SELECT /* ; */ 1 FROM t",
+			expectedErr: nil,
+		},
+		{
+			name:        "semicolon in nested block comment",
+			input:       "SELECT /* outer /* ; inner */ outer */ 1 FROM t",
+			expectedErr: nil,
+		},
+
+		// Trailing semicolon - should be allowed
+		{
+			name:        "trailing semicolon",
+			input:       "SELECT 1 FROM t;",
+			expectedErr: nil,
+		},
+		{
+			name:        "trailing semicolon with whitespace",
+			input:       "SELECT 1 FROM t;   \n\t",
+			expectedErr: nil,
+		},
+
+		// Edge cases
+		{
+			name:        "escaped single quote with semicolon",
+			input:       "SELECT '''';' FROM t",
+			expectedErr: ErrMultipleStatements, // ' followed by '' (escaped) then ' closes, then ; SELECT
+		},
+		{
+			name:        "complex escaped quotes",
+			input:       "SELECT 'it''s;ok' FROM t",
+			expectedErr: nil,
+		},
+		{
+			name:        "semicolon after closing string",
+			input:       "SELECT 'text'; SELECT 2",
+			expectedErr: ErrMultipleStatements,
 		},
 	}
 
