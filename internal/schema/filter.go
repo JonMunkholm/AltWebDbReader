@@ -47,6 +47,32 @@ var promptInjectionPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\b(EXEC|EXECUTE|xp_cmdshell|pg_read_file|pg_ls_dir)\b`),
 }
 
+// PII patterns to detect and redact from comments.
+// Unlike prompt injection patterns (which reject the entire comment),
+// these patterns redact only the sensitive portion while preserving context.
+var piiPatterns = []*regexp.Regexp{
+	// SSN: 123-45-6789
+	regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`),
+
+	// Credit card numbers: 4111-1111-1111-1111 or 4111111111111111 or 4111 1111 1111 1111
+	regexp.MustCompile(`\b\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}\b`),
+
+	// Email addresses: user@domain.com
+	regexp.MustCompile(`\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`),
+
+	// Phone numbers: 123-456-7890, 123.456.7890, 123 456 7890
+	regexp.MustCompile(`\b\d{3}[-.\s]?\d{3}[-.\s]?\d{4}\b`),
+
+	// IP addresses: 192.168.1.1
+	regexp.MustCompile(`\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b`),
+
+	// Passwords/secrets with values: password=xyz, api_key: abc123, token = secret
+	regexp.MustCompile(`(?i)\b(password|secret|api[-_]?key|token|credential|private[-_]?key)\s*[:=]\s*\S+`),
+
+	// Sample/example data markers with values: Sample: xyz, Example: 123, test data: abc
+	regexp.MustCompile(`(?i)\b(sample|example|test[-_\s]?data|default)\s*[:=]\s*\S+`),
+}
+
 // ToTextFiltered serializes the schema with security filtering applied.
 //
 // This is the secure method for LLM exports. It applies the following protections:
@@ -146,11 +172,13 @@ func tableToTextFiltered(t Table, opts FilterOptions) string {
 //
 // Security measures applied:
 //  1. Remove control characters (prevent terminal escape sequences)
-//  2. Detect and remove prompt injection patterns
-//  3. Truncate to MaxCommentLength (prevent token stuffing)
-//  4. Normalize whitespace (prevent hidden instructions via whitespace)
+//  2. Normalize whitespace (prevent hidden instructions via whitespace)
+//  3. Detect and reject prompt injection patterns (returns empty string)
+//  4. Redact PII-like patterns (SSN, credit cards, emails, etc.)
+//  5. Truncate to MaxCommentLength (prevent token stuffing)
 //
 // Returns empty string if the comment appears malicious or only contains whitespace.
+// PII patterns are redacted with [REDACTED] rather than rejecting the entire comment.
 func SanitizeComment(comment string) string {
 	if comment == "" {
 		return ""
@@ -183,7 +211,18 @@ func SanitizeComment(comment string) string {
 		}
 	}
 
-	// Step 4: Truncate to maximum length
+	// Step 4: Redact PII-like patterns (preserve comment structure, hide sensitive values)
+	for _, pattern := range piiPatterns {
+		cleaned = pattern.ReplaceAllString(cleaned, "[REDACTED]")
+	}
+
+	// Collapse any resulting double-redactions or extra spaces from redaction
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" {
+		return ""
+	}
+
+	// Step 5: Truncate to maximum length
 	if len(cleaned) > MaxCommentLength {
 		// Truncate at word boundary if possible
 		cleaned = truncateAtWord(cleaned, MaxCommentLength)

@@ -1027,16 +1027,12 @@ func TestParseOrderBy_ComplexQueries_Disabled(t *testing.T) {
 			query: "SELECT *, (SELECT x FROM y ORDER BY z LIMIT 1) FROM t ORDER BY id",
 		},
 		{
-			name:  "CTE with order by",
-			query: "WITH ranked AS (SELECT * FROM t ORDER BY score) SELECT * FROM ranked ORDER BY id",
-		},
-		{
-			name:  "multiple CTEs",
-			query: "WITH a AS (SELECT 1), b AS (SELECT 2) SELECT * FROM a, b ORDER BY 1",
-		},
-		{
 			name:  "EXISTS subquery",
 			query: "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM other ORDER BY x) ORDER BY id",
+		},
+		{
+			name:  "CTE with UNION - multiple SELECTs at depth 0",
+			query: "WITH cte AS (SELECT 1) SELECT * FROM cte UNION SELECT * FROM other ORDER BY id",
 		},
 	}
 
@@ -1045,6 +1041,55 @@ func TestParseOrderBy_ComplexQueries_Disabled(t *testing.T) {
 			result := ParseOrderBy(tt.query)
 			if result != nil {
 				t.Errorf("ParseOrderBy should return nil for complex query, got %+v", result)
+			}
+		})
+	}
+}
+
+func TestParseOrderBy_SimpleCTEs(t *testing.T) {
+	// Simple CTEs are now supported - the ORDER BY on the final SELECT is parseable
+	tests := []struct {
+		name            string
+		query           string
+		expectedColumns []string
+		expectedAsc     []bool
+	}{
+		{
+			name:            "simple CTE with order by",
+			query:           "WITH ranked AS (SELECT * FROM t ORDER BY score) SELECT * FROM ranked ORDER BY id",
+			expectedColumns: []string{"id"},
+			expectedAsc:     []bool{true},
+		},
+		{
+			name:            "multiple CTEs",
+			query:           "WITH a AS (SELECT 1), b AS (SELECT 2) SELECT * FROM a, b ORDER BY col",
+			expectedColumns: []string{"col"},
+			expectedAsc:     []bool{true},
+		},
+		{
+			name:            "CTE with DESC order",
+			query:           "WITH active AS (SELECT * FROM users WHERE active) SELECT * FROM active ORDER BY created_at DESC, id ASC",
+			expectedColumns: []string{"created_at", "id"},
+			expectedAsc:     []bool{false, true},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := ParseOrderBy(tt.query)
+			if result == nil {
+				t.Fatal("ParseOrderBy returned nil, expected parsed result")
+			}
+			if len(result.Columns) != len(tt.expectedColumns) {
+				t.Fatalf("Columns = %v, want %v", result.Columns, tt.expectedColumns)
+			}
+			for i := range tt.expectedColumns {
+				if result.Columns[i] != tt.expectedColumns[i] {
+					t.Errorf("Columns[%d] = %q, want %q", i, result.Columns[i], tt.expectedColumns[i])
+				}
+				if result.Ascending[i] != tt.expectedAsc[i] {
+					t.Errorf("Ascending[%d] = %v, want %v", i, result.Ascending[i], tt.expectedAsc[i])
+				}
 			}
 		})
 	}
@@ -1405,19 +1450,29 @@ func TestIsComplexQuery(t *testing.T) {
 			complex: true,
 		},
 		{
-			name:    "CTE",
+			name:    "simple CTE - not complex",
 			query:   "WITH cte AS (SELECT 1) SELECT * FROM cte",
-			complex: true,
+			complex: false,
 		},
 		{
-			name:    "CTE with newline",
+			name:    "simple CTE with newline - not complex",
 			query:   "WITH\ncte AS (SELECT 1) SELECT * FROM cte",
-			complex: true,
+			complex: false,
 		},
 		{
-			name:    "CTE with tab",
+			name:    "simple CTE with tab - not complex",
 			query:   "WITH\tcte AS (SELECT 1) SELECT * FROM cte",
-			complex: true,
+			complex: false,
+		},
+		{
+			name:    "CTE with subquery in final SELECT - complex",
+			query:   "WITH cte AS (SELECT 1) SELECT * FROM (SELECT * FROM cte) sub",
+			complex: true, // subquery in final SELECT - ORDER BY parsing unreliable
+		},
+		{
+			name:    "CTE with UNION in final SELECT - complex",
+			query:   "WITH cte AS (SELECT 1) SELECT * FROM cte UNION SELECT * FROM other",
+			complex: true, // UNION creates two SELECTs at depth 0
 		},
 		// False positive tests - these should NOT be marked as complex
 		{
@@ -1558,6 +1613,73 @@ func TestCountKeyword(t *testing.T) {
 	}
 }
 
+func TestCountKeywordAtDepth0(t *testing.T) {
+	tests := []struct {
+		name     string
+		query    string
+		keyword  string
+		expected int
+	}{
+		{
+			name:     "single SELECT at depth 0",
+			query:    "SELECT * FROM users",
+			keyword:  "select",
+			expected: 1,
+		},
+		{
+			name:     "SELECT in subquery - only count outer",
+			query:    "SELECT * FROM (SELECT * FROM t) sub",
+			keyword:  "select",
+			expected: 1,
+		},
+		{
+			name:     "CTE - SELECT inside parens not counted",
+			query:    "WITH cte AS (SELECT 1) SELECT * FROM cte",
+			keyword:  "select",
+			expected: 1,
+		},
+		{
+			name:     "multiple CTEs - only final SELECT at depth 0",
+			query:    "WITH a AS (SELECT 1), b AS (SELECT 2) SELECT * FROM a, b",
+			keyword:  "select",
+			expected: 1,
+		},
+		{
+			name:     "CTE with subquery in final SELECT - one at depth 0",
+			query:    "WITH cte AS (SELECT 1) SELECT * FROM (SELECT * FROM cte) sub",
+			keyword:  "select",
+			expected: 1, // subquery SELECT is inside () so at depth 1
+		},
+		{
+			name:     "nested subquery - one at depth 0",
+			query:    "SELECT * FROM (SELECT * FROM (SELECT * FROM t) a) b",
+			keyword:  "select",
+			expected: 1,
+		},
+		{
+			name:     "string literal at depth 0 - should not count",
+			query:    "SELECT * FROM t WHERE x = 'SELECT'",
+			keyword:  "select",
+			expected: 1,
+		},
+		{
+			name:     "UNION - two SELECTs at depth 0",
+			query:    "SELECT 1 UNION SELECT 2",
+			keyword:  "select",
+			expected: 2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := countKeywordAtDepth0(tt.query, tt.keyword)
+			if result != tt.expected {
+				t.Errorf("countKeywordAtDepth0(%q, %q) = %d, want %d", tt.query, tt.keyword, result, tt.expected)
+			}
+		})
+	}
+}
+
 func TestHasWhereClause_Security(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -1641,5 +1763,484 @@ func TestExtractOrderByClause(t *testing.T) {
 				t.Errorf("extractOrderByClause(%q) = %q, want %q", tt.input, result, tt.expected)
 			}
 		})
+	}
+}
+
+// =============================================================================
+// Placeholder Lexical Parsing Tests
+// =============================================================================
+
+func TestFindMaxPlaceholder_Basic(t *testing.T) {
+	tests := []struct {
+		name     string
+		query    string
+		expected int
+	}{
+		{
+			name:     "no placeholders",
+			query:    "SELECT * FROM users",
+			expected: 0,
+		},
+		{
+			name:     "single placeholder",
+			query:    "SELECT * FROM users WHERE id = $1",
+			expected: 1,
+		},
+		{
+			name:     "multiple sequential placeholders",
+			query:    "SELECT * FROM users WHERE id = $1 AND name = $2",
+			expected: 2,
+		},
+		{
+			name:     "non-sequential placeholders",
+			query:    "SELECT * FROM users WHERE id = $3 AND name = $1",
+			expected: 3,
+		},
+		{
+			name:     "high placeholder number",
+			query:    "SELECT * FROM t WHERE a = $10 AND b = $5",
+			expected: 10,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := findMaxPlaceholder(tt.query)
+			if result != tt.expected {
+				t.Errorf("findMaxPlaceholder(%q) = %d, want %d", tt.query, result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestFindMaxPlaceholder_IgnoresStrings(t *testing.T) {
+	tests := []struct {
+		name     string
+		query    string
+		expected int
+	}{
+		{
+			name:     "placeholder in single-quoted string only",
+			query:    "SELECT '$1 price' FROM t",
+			expected: 0,
+		},
+		{
+			name:     "real placeholder after string placeholder",
+			query:    "SELECT '$1 price' FROM t WHERE id = $1",
+			expected: 1,
+		},
+		{
+			name:     "high placeholder in string, low real",
+			query:    "SELECT '$99 price' FROM t WHERE id = $1",
+			expected: 1,
+		},
+		{
+			name:     "placeholder in double-quoted identifier",
+			query:    `SELECT * FROM t WHERE "$1" = 1 AND id = $2`,
+			expected: 2,
+		},
+		{
+			name:     "escaped quote with placeholder after",
+			query:    "SELECT 'it''s $1' FROM t WHERE id = $1",
+			expected: 1,
+		},
+		{
+			name:     "multiple string placeholders",
+			query:    "SELECT '$1', '$2', '$3' FROM t WHERE id = $1",
+			expected: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := findMaxPlaceholder(tt.query)
+			if result != tt.expected {
+				t.Errorf("findMaxPlaceholder(%q) = %d, want %d", tt.query, result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestFindMaxPlaceholder_IgnoresComments(t *testing.T) {
+	tests := []struct {
+		name     string
+		query    string
+		expected int
+	}{
+		{
+			name:     "placeholder in line comment only",
+			query:    "SELECT * FROM t -- $1 placeholder",
+			expected: 0,
+		},
+		{
+			name:     "real placeholder after line comment",
+			query:    "SELECT * FROM t -- $99 comment\nWHERE id = $1",
+			expected: 1,
+		},
+		{
+			name:     "placeholder in block comment only",
+			query:    "SELECT * FROM t /* $1 placeholder */",
+			expected: 0,
+		},
+		{
+			name:     "real placeholder after block comment",
+			query:    "SELECT * FROM t /* $99 */ WHERE id = $1",
+			expected: 1,
+		},
+		{
+			name:     "multiline block comment with placeholder",
+			query:    "SELECT * FROM t /*\n$99\n*/ WHERE id = $1",
+			expected: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := findMaxPlaceholder(tt.query)
+			if result != tt.expected {
+				t.Errorf("findMaxPlaceholder(%q) = %d, want %d", tt.query, result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestFindMaxPlaceholder_IgnoresDollarQuotes(t *testing.T) {
+	tests := []struct {
+		name     string
+		query    string
+		expected int
+	}{
+		{
+			name:     "placeholder in empty dollar quote",
+			query:    "SELECT $$contains $1$$ FROM t",
+			expected: 0,
+		},
+		{
+			name:     "placeholder in tagged dollar quote",
+			query:    "SELECT $tag$contains $1$tag$ FROM t",
+			expected: 0,
+		},
+		{
+			name:     "real placeholder after dollar quote",
+			query:    "SELECT $$contains $99$$ FROM t WHERE id = $1",
+			expected: 1,
+		},
+		{
+			name:     "function body with placeholder",
+			query:    "SELECT $func$ SELECT * FROM t WHERE x = $1 $func$ AS q WHERE id = $2",
+			expected: 2,
+		},
+		{
+			name:     "dollar placeholder is not dollar quote",
+			query:    "SELECT * FROM t WHERE price = $1",
+			expected: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := findMaxPlaceholder(tt.query)
+			if result != tt.expected {
+				t.Errorf("findMaxPlaceholder(%q) = %d, want %d", tt.query, result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestRenumberPlaceholders_Basic(t *testing.T) {
+	tests := []struct {
+		name     string
+		clause   string
+		offset   int
+		expected string
+	}{
+		{
+			name:     "single placeholder offset 0",
+			clause:   "id > $1",
+			offset:   0,
+			expected: "id > $1",
+		},
+		{
+			name:     "single placeholder offset 2",
+			clause:   "id > $1",
+			offset:   2,
+			expected: "id > $3",
+		},
+		{
+			name:     "multiple placeholders",
+			clause:   "(a > $1) OR (a = $2 AND b > $3)",
+			offset:   5,
+			expected: "(a > $6) OR (a = $7 AND b > $8)",
+		},
+		{
+			name:     "no placeholders",
+			clause:   "id > 100",
+			offset:   5,
+			expected: "id > 100",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := renumberPlaceholders(tt.clause, tt.offset)
+			if result != tt.expected {
+				t.Errorf("renumberPlaceholders(%q, %d) = %q, want %q", tt.clause, tt.offset, result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestRenumberPlaceholders_PreservesStrings(t *testing.T) {
+	tests := []struct {
+		name     string
+		clause   string
+		offset   int
+		expected string
+	}{
+		{
+			name:     "placeholder in string preserved",
+			clause:   "label = '$1 price' AND id > $1",
+			offset:   2,
+			expected: "label = '$1 price' AND id > $3",
+		},
+		{
+			name:     "placeholder in double quotes preserved",
+			clause:   `"$1" = 1 AND id > $1`,
+			offset:   2,
+			expected: `"$1" = 1 AND id > $3`,
+		},
+		{
+			name:     "escaped quote handled correctly",
+			clause:   "x = 'it''s $1' AND id > $1",
+			offset:   2,
+			expected: "x = 'it''s $1' AND id > $3",
+		},
+		{
+			name:     "multiple strings with placeholders",
+			clause:   "a = '$1' AND b = '$2' AND id > $1",
+			offset:   5,
+			expected: "a = '$1' AND b = '$2' AND id > $6",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := renumberPlaceholders(tt.clause, tt.offset)
+			if result != tt.expected {
+				t.Errorf("renumberPlaceholders(%q, %d) = %q, want %q", tt.clause, tt.offset, result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestRenumberPlaceholders_PreservesComments(t *testing.T) {
+	tests := []struct {
+		name     string
+		clause   string
+		offset   int
+		expected string
+	}{
+		{
+			name:     "placeholder in line comment preserved",
+			clause:   "id > $1 -- was $2",
+			offset:   2,
+			expected: "id > $3 -- was $2",
+		},
+		{
+			name:     "line comment ends at newline",
+			clause:   "-- $1\nid > $1",
+			offset:   2,
+			expected: "-- $1\nid > $3",
+		},
+		{
+			name:     "placeholder in block comment preserved",
+			clause:   "id > $1 /* $2 placeholder */",
+			offset:   2,
+			expected: "id > $3 /* $2 placeholder */",
+		},
+		{
+			name:     "multiline block comment",
+			clause:   "/* $1\n$2\n$3 */ id > $1",
+			offset:   2,
+			expected: "/* $1\n$2\n$3 */ id > $3",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := renumberPlaceholders(tt.clause, tt.offset)
+			if result != tt.expected {
+				t.Errorf("renumberPlaceholders(%q, %d) = %q, want %q", tt.clause, tt.offset, result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestRenumberPlaceholders_PreservesDollarQuotes(t *testing.T) {
+	tests := []struct {
+		name     string
+		clause   string
+		offset   int
+		expected string
+	}{
+		{
+			name:     "placeholder in empty dollar quote preserved",
+			clause:   "body = $$contains $1$$ AND id > $1",
+			offset:   2,
+			expected: "body = $$contains $1$$ AND id > $3",
+		},
+		{
+			name:     "placeholder in tagged dollar quote preserved",
+			clause:   "body = $tag$contains $1$tag$ AND id > $1",
+			offset:   2,
+			expected: "body = $tag$contains $1$tag$ AND id > $3",
+		},
+		{
+			name:     "function body placeholder preserved",
+			clause:   "$func$ SELECT $1 $func$ AND x > $1",
+			offset:   5,
+			expected: "$func$ SELECT $1 $func$ AND x > $6",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := renumberPlaceholders(tt.clause, tt.offset)
+			if result != tt.expected {
+				t.Errorf("renumberPlaceholders(%q, %d) = %q, want %q", tt.clause, tt.offset, result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestExtractPlaceholderNumber(t *testing.T) {
+	tests := []struct {
+		name       string
+		s          string
+		pos        int
+		wantNum    int
+		wantEndPos int
+	}{
+		{
+			name:       "simple $1",
+			s:          "$1",
+			pos:        0,
+			wantNum:    1,
+			wantEndPos: 2,
+		},
+		{
+			name:       "multi-digit $123",
+			s:          "$123",
+			pos:        0,
+			wantNum:    123,
+			wantEndPos: 4,
+		},
+		{
+			name:       "placeholder in middle",
+			s:          "WHERE id = $5 AND",
+			pos:        11,
+			wantNum:    5,
+			wantEndPos: 13,
+		},
+		{
+			name:       "not a placeholder - no digits",
+			s:          "$abc",
+			pos:        0,
+			wantNum:    0,
+			wantEndPos: 0,
+		},
+		{
+			name:       "not at $ position",
+			s:          "SELECT $1",
+			pos:        0,
+			wantNum:    0,
+			wantEndPos: 0,
+		},
+		{
+			name:       "empty string",
+			s:          "",
+			pos:        0,
+			wantNum:    0,
+			wantEndPos: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			num, endPos := extractPlaceholderNumber(tt.s, tt.pos)
+			if num != tt.wantNum {
+				t.Errorf("num = %d, want %d", num, tt.wantNum)
+			}
+			if endPos != tt.wantEndPos {
+				t.Errorf("endPos = %d, want %d", endPos, tt.wantEndPos)
+			}
+		})
+	}
+}
+
+// =============================================================================
+// Integration Tests - InjectWhereClause with Complex Queries
+// =============================================================================
+
+func TestInjectWhereClause_PlaceholdersInStrings(t *testing.T) {
+	c := &Cursor{
+		Values:    []any{100},
+		Columns:   []string{"id"},
+		Ascending: []bool{true},
+	}
+
+	// Query has $1 in a string literal - should NOT count as existing placeholder
+	query := "SELECT '$1 price' FROM users WHERE active = $1 ORDER BY id"
+	result, args := InjectWhereClause(query, c)
+
+	// The cursor's WHERE clause should be renumbered after $1 (the real one)
+	expected := "SELECT '$1 price' FROM users WHERE active = $1 AND (id > $2) ORDER BY id"
+	if result != expected {
+		t.Errorf("result = %q\nwant   = %q", result, expected)
+	}
+	if len(args) != 1 || args[0] != 100 {
+		t.Errorf("args = %v, want [100]", args)
+	}
+}
+
+func TestInjectWhereClause_PlaceholdersInComments(t *testing.T) {
+	c := &Cursor{
+		Values:    []any{100},
+		Columns:   []string{"id"},
+		Ascending: []bool{true},
+	}
+
+	// Query has $99 in a comment - should NOT count as existing placeholder
+	query := "SELECT * FROM users -- $99 comment\nWHERE active = $1 ORDER BY id"
+	result, args := InjectWhereClause(query, c)
+
+	// The cursor's WHERE clause should be renumbered after $1 (ignoring $99 in comment)
+	expected := "SELECT * FROM users -- $99 comment\nWHERE active = $1 AND (id > $2) ORDER BY id"
+	if result != expected {
+		t.Errorf("result = %q\nwant   = %q", result, expected)
+	}
+	if len(args) != 1 || args[0] != 100 {
+		t.Errorf("args = %v, want [100]", args)
+	}
+}
+
+func TestInjectWhereClause_PlaceholdersInDollarQuotes(t *testing.T) {
+	c := &Cursor{
+		Values:    []any{100},
+		Columns:   []string{"id"},
+		Ascending: []bool{true},
+	}
+
+	// Query has $99 in a dollar quote - should NOT count as existing placeholder
+	query := "SELECT $$contains $99$$ FROM users WHERE active = $1 ORDER BY id"
+	result, args := InjectWhereClause(query, c)
+
+	// The cursor's WHERE clause should be renumbered after $1 (ignoring $99 in dollar quote)
+	expected := "SELECT $$contains $99$$ FROM users WHERE active = $1 AND (id > $2) ORDER BY id"
+	if result != expected {
+		t.Errorf("result = %q\nwant   = %q", result, expected)
+	}
+	if len(args) != 1 || args[0] != 100 {
+		t.Errorf("args = %v, want [100]", args)
 	}
 }

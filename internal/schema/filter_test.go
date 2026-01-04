@@ -517,6 +517,246 @@ func TestSanitizeComment_SafePatterns(t *testing.T) {
 }
 
 // =============================================================================
+// PII Detection and Redaction Tests
+// =============================================================================
+
+func TestSanitizeComment_PII_SSN(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		// Note: "Sample:" triggers sample data pattern which also redacts
+		{"SSN: 123-45-6789 for testing", "SSN: [REDACTED] for testing"},
+		{"Contains 999-99-9999 somewhere", "Contains [REDACTED] somewhere"},
+		{"Multiple 123-45-6789 and 987-65-4321", "Multiple [REDACTED] and [REDACTED]"},
+		{"The SSN format is 123-45-6789", "The SSN format is [REDACTED]"},
+	}
+
+	for _, tt := range tests {
+		result := SanitizeComment(tt.input)
+		if result != tt.want {
+			t.Errorf("SanitizeComment(%q) = %q, want %q", tt.input, result, tt.want)
+		}
+	}
+}
+
+func TestSanitizeComment_PII_CreditCard(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		// Note: "Test data:" triggers sample data pattern - tests that case separately
+		{"Card number: 4111-1111-1111-1111", "Card number: [REDACTED]"},
+		{"Card: 4111111111111111", "Card: [REDACTED]"},
+		{"Card 4111 1111 1111 1111 here", "Card [REDACTED] here"},
+		{"Visa: 4242424242424242", "Visa: [REDACTED]"},
+		{"Payment with 5555555555554444", "Payment with [REDACTED]"},
+	}
+
+	for _, tt := range tests {
+		result := SanitizeComment(tt.input)
+		if result != tt.want {
+			t.Errorf("SanitizeComment(%q) = %q, want %q", tt.input, result, tt.want)
+		}
+	}
+}
+
+func TestSanitizeComment_PII_Email(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		// Note: "Example:" triggers sample data pattern - tests that case separately
+		{"Email address: user@domain.com", "Email address: [REDACTED]"},
+		{"Contact user@example.org for help", "Contact [REDACTED] for help"},
+		{"Send to test.user+tag@sub.domain.co.uk", "Send to [REDACTED]"},
+		{"Emails: a@b.com and c@d.net", "Emails: [REDACTED] and [REDACTED]"},
+	}
+
+	for _, tt := range tests {
+		result := SanitizeComment(tt.input)
+		if result != tt.want {
+			t.Errorf("SanitizeComment(%q) = %q, want %q", tt.input, result, tt.want)
+		}
+	}
+}
+
+func TestSanitizeComment_PII_Phone(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"Phone: 123-456-7890", "Phone: [REDACTED]"},
+		{"Call 123.456.7890 for support", "Call [REDACTED] for support"},
+		{"Tel: 123 456 7890", "Tel: [REDACTED]"},
+		{"Number 5551234567 here", "Number [REDACTED] here"},
+	}
+
+	for _, tt := range tests {
+		result := SanitizeComment(tt.input)
+		if result != tt.want {
+			t.Errorf("SanitizeComment(%q) = %q, want %q", tt.input, result, tt.want)
+		}
+	}
+}
+
+func TestSanitizeComment_PII_IPAddress(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"Server IP: 192.168.1.1", "Server IP: [REDACTED]"},
+		{"From 10.0.0.1 to 10.0.0.255", "From [REDACTED] to [REDACTED]"},
+		{"Localhost 127.0.0.1 for testing", "Localhost [REDACTED] for testing"},
+		{"IP address 8.8.8.8", "IP address [REDACTED]"},
+	}
+
+	for _, tt := range tests {
+		result := SanitizeComment(tt.input)
+		if result != tt.want {
+			t.Errorf("SanitizeComment(%q) = %q, want %q", tt.input, result, tt.want)
+		}
+	}
+}
+
+func TestSanitizeComment_PII_Secrets(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		// Comments that are entirely secrets return just [REDACTED]
+		{"Set password=changeme", "Set [REDACTED]"},
+		{"Use api_key: sk-12345abc", "Use [REDACTED]"},
+		{"Store secret: mysecretvalue here", "Store [REDACTED] here"},
+		{"Has credential=admin:pass value", "Has [REDACTED] value"},
+		{"Using apikey: AKIAIOSFODNN7 for auth", "Using [REDACTED] for auth"},
+		{"Set private_key=-----BEGIN for encryption", "Set [REDACTED] for encryption"},
+		// Entire comment is secret - still shows redaction marker
+		{"token=bearer_xyz123", "[REDACTED]"},
+		{"password=changeme", "[REDACTED]"},
+	}
+
+	for _, tt := range tests {
+		result := SanitizeComment(tt.input)
+		if result != tt.want {
+			t.Errorf("SanitizeComment(%q) = %q, want %q", tt.input, result, tt.want)
+		}
+	}
+}
+
+func TestSanitizeComment_PII_SampleData(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		// Sample/Example markers followed by values get redacted
+		{"Sample: 12345", "[REDACTED]"},
+		{"Example: john_doe", "[REDACTED]"},
+		{"test data: abcdef", "[REDACTED]"},
+		{"Default: none", "[REDACTED]"},
+		{"testdata=xyz123", "[REDACTED]"},
+		{"sample=test_value", "[REDACTED]"},
+		// With context preserved
+		{"Value is sample: test123 here", "Value is [REDACTED] here"},
+		{"The example: foo shows usage", "The [REDACTED] shows usage"},
+	}
+
+	for _, tt := range tests {
+		result := SanitizeComment(tt.input)
+		if result != tt.want {
+			t.Errorf("SanitizeComment(%q) = %q, want %q", tt.input, result, tt.want)
+		}
+	}
+}
+
+func TestSanitizeComment_PII_PreservesContext(t *testing.T) {
+	// These tests verify that redaction preserves useful context
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"User email address (e.g., user@example.com)", "User email address (e.g., [REDACTED])"},
+		{"Contact phone like 555-123-4567 required", "Contact phone like [REDACTED] required"},
+		{"Server at 192.168.1.100 handles requests", "Server at [REDACTED] handles requests"},
+	}
+
+	for _, tt := range tests {
+		result := SanitizeComment(tt.input)
+		if result != tt.want {
+			t.Errorf("SanitizeComment(%q) = %q, want %q", tt.input, result, tt.want)
+		}
+	}
+}
+
+func TestSanitizeComment_PII_OnlyPII_ShowsRedacted(t *testing.T) {
+	// Comments that are entirely PII should show [REDACTED] marker
+	// This indicates to the LLM that there was sensitive content
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"user@example.com", "[REDACTED]"},
+		{"123-45-6789", "[REDACTED]"},
+		{"password=secret123", "[REDACTED]"},
+		{"4111111111111111", "[REDACTED]"},
+	}
+
+	for _, tt := range tests {
+		result := SanitizeComment(tt.input)
+		if result != tt.want {
+			t.Errorf("SanitizeComment(%q) = %q, want %q", tt.input, result, tt.want)
+		}
+	}
+}
+
+func TestSanitizeComment_PII_NotFalsePositives(t *testing.T) {
+	// These should NOT be redacted (not actually PII patterns)
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"Version 2.3.4", "Version 2.3.4"},                              // Not an IP (missing octet)
+		{"Reference ID 12345", "Reference ID 12345"},                    // Not SSN format
+		{"Amount: $1,234.56", "Amount: $1,234.56"},                      // Currency, not PII
+		{"Year 2024", "Year 2024"},                                      // Just a year
+		{"Code ABC-123", "Code ABC-123"},                                // Not SSN pattern
+		{"The password field stores hashed values", "The password field stores hashed values"}, // No value assignment
+		{"See sample documentation", "See sample documentation"},        // No value assignment
+	}
+
+	for _, tt := range tests {
+		result := SanitizeComment(tt.input)
+		if result != tt.want {
+			t.Errorf("SanitizeComment(%q) = %q, want %q (false positive)", tt.input, result, tt.want)
+		}
+	}
+}
+
+func TestSanitizeComment_PII_MultiplePIITypes(t *testing.T) {
+	// Test comments with multiple types of PII
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{
+			"Contact user@test.com or 555-123-4567",
+			"Contact [REDACTED] or [REDACTED]",
+		},
+		{
+			"Server 10.0.0.1 user admin@local.net",
+			"Server [REDACTED] user [REDACTED]",
+		},
+	}
+
+	for _, tt := range tests {
+		result := SanitizeComment(tt.input)
+		if result != tt.want {
+			t.Errorf("SanitizeComment(%q) = %q, want %q", tt.input, result, tt.want)
+		}
+	}
+}
+
+// =============================================================================
 // matchesAnyPattern Tests
 // =============================================================================
 

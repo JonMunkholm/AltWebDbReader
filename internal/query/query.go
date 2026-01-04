@@ -224,6 +224,65 @@ func containsMultipleStatements(query string) bool {
 	return false
 }
 
+// skipLeadingCommentsAndWhitespace returns the query with leading whitespace
+// and SQL comments removed. This allows validation to see the actual SQL
+// statement even when queries begin with comments.
+//
+// Handles:
+//   - Whitespace (spaces, tabs, newlines)
+//   - Line comments (-- to end of line)
+//   - Block comments (/* */ with nesting support)
+func skipLeadingCommentsAndWhitespace(query string) string {
+	runes := []rune(query)
+	n := len(runes)
+	i := 0
+
+	for i < n {
+		ch := runes[i]
+
+		// Skip whitespace
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+			i++
+			continue
+		}
+
+		// Line comment: -- to end of line
+		if ch == '-' && i+1 < n && runes[i+1] == '-' {
+			i += 2
+			for i < n && runes[i] != '\n' {
+				i++
+			}
+			if i < n {
+				i++ // skip newline
+			}
+			continue
+		}
+
+		// Block comment: /* */ with nesting
+		if ch == '/' && i+1 < n && runes[i+1] == '*' {
+			depth := 1
+			i += 2
+			for i < n && depth > 0 {
+				if i+1 < n && runes[i] == '*' && runes[i+1] == '/' {
+					depth--
+					i += 2
+				} else if i+1 < n && runes[i] == '/' && runes[i+1] == '*' {
+					depth++
+					i += 2
+				} else {
+					i++
+				}
+			}
+			continue
+		}
+
+		// Found start of actual SQL
+		break
+	}
+
+	return string(runes[i:])
+}
+
 // findDollarTagEnd finds the end of a dollar tag starting at position i.
 // Returns the index of the closing $ or i if no valid tag found.
 // Dollar tags are: $$ or $tag$ where tag is [A-Za-z0-9_]*
@@ -267,8 +326,10 @@ func Validate(raw string) (string, error) {
 	}
 
 	// First-pass filter: must start with SELECT or WITH
-	lower := strings.ToLower(query)
-	if !strings.HasPrefix(lower, "select") && !strings.HasPrefix(lower, "with") {
+	// Skip leading comments to find the actual statement start
+	queryStart := skipLeadingCommentsAndWhitespace(query)
+	lowerStart := strings.ToLower(queryStart)
+	if !strings.HasPrefix(lowerStart, "select") && !strings.HasPrefix(lowerStart, "with") {
 		return "", ErrNotSelectQuery
 	}
 

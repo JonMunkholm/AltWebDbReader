@@ -497,6 +497,38 @@ func TestLoad_LLMSchemaEnvironmentOverrides(t *testing.T) {
 	}
 }
 
+// =============================================================================
+// SchemaEndpointConfig Tests
+// =============================================================================
+
+func TestLoad_SchemaEndpointDefaults(t *testing.T) {
+	// Clear relevant env var
+	os.Unsetenv("SCHEMA_INCLUDE_COMMENTS")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+
+	// Secure default: comments disabled
+	if cfg.SchemaEndpoint.IncludeComments != false {
+		t.Errorf("SchemaEndpoint.IncludeComments = %v, want false (secure default)", cfg.SchemaEndpoint.IncludeComments)
+	}
+}
+
+func TestLoad_SchemaEndpointEnvironmentOverride(t *testing.T) {
+	t.Setenv("SCHEMA_INCLUDE_COMMENTS", "true")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+
+	if cfg.SchemaEndpoint.IncludeComments != true {
+		t.Errorf("SchemaEndpoint.IncludeComments = %v, want true", cfg.SchemaEndpoint.IncludeComments)
+	}
+}
+
 // validConfig returns a valid configuration for testing modifications.
 func validConfig() *Config {
 	return &Config{

@@ -15,11 +15,18 @@ import (
 // Config holds all application configuration.
 // It is immutable after Load() returns.
 type Config struct {
-	Server    ServerConfig
-	DB        DBConfig
-	Query     QueryConfig
-	Timeouts  TimeoutConfig
-	LLMSchema LLMSchemaConfig
+	Server         ServerConfig
+	DB             DBConfig
+	Query          QueryConfig
+	Timeouts       TimeoutConfig
+	LLMSchema      LLMSchemaConfig
+	SchemaEndpoint SchemaEndpointConfig
+}
+
+// SchemaEndpointConfig controls what schema information is exposed via the /api/v1/schema endpoint.
+// Secure by default: comments are excluded to prevent sensitive information leakage.
+type SchemaEndpointConfig struct {
+	IncludeComments bool // Include column comments (default: false for security)
 }
 
 // LLMSchemaConfig controls what schema information is sent to LLM providers.
@@ -124,6 +131,9 @@ func Load() (*Config, error) {
 			IncludeComments:  envBool("LLM_SCHEMA_INCLUDE_COMMENTS", false),
 			IncludeRowCounts: envBool("LLM_SCHEMA_INCLUDE_ROW_COUNTS", false),
 			ExcludeTables:    envStringSlice("LLM_SCHEMA_EXCLUDE_TABLES", nil),
+		},
+		SchemaEndpoint: SchemaEndpointConfig{
+			IncludeComments: envBool("SCHEMA_INCLUDE_COMMENTS", false),
 		},
 	}
 

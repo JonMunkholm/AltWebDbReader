@@ -214,4 +214,50 @@ func TestMetaJSONOmitEmpty(t *testing.T) {
 	if _, ok := metaMap["query_time_ms"]; ok {
 		t.Error("Meta should omit zero query_time_ms")
 	}
+	if _, ok := metaMap["pagination_disabled"]; ok {
+		t.Error("Meta should omit false pagination_disabled")
+	}
+	if _, ok := metaMap["pagination_reason"]; ok {
+		t.Error("Meta should omit empty pagination_reason")
+	}
+}
+
+func TestMetaPaginationDisabled(t *testing.T) {
+	// Test that pagination_disabled and pagination_reason are properly serialized when set
+	meta := &Meta{
+		RowCount:           5,
+		HasMore:            true,
+		PaginationDisabled: true,
+		PaginationReason:   "duplicate column names prevent cursor creation",
+	}
+	resp := OKWithMeta("data", meta)
+
+	b, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+
+	var decoded map[string]any
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+
+	metaMap, ok := decoded["meta"].(map[string]any)
+	if !ok {
+		t.Fatal("Response should have meta field")
+	}
+
+	// Should have pagination_disabled when true
+	if paginationDisabled, ok := metaMap["pagination_disabled"]; !ok || paginationDisabled != true {
+		t.Errorf("Meta should include pagination_disabled=true, got %v", paginationDisabled)
+	}
+
+	// Should have pagination_reason when set
+	reason, ok := metaMap["pagination_reason"].(string)
+	if !ok || reason == "" {
+		t.Errorf("Meta should include pagination_reason, got %v", metaMap["pagination_reason"])
+	}
+	if reason != "duplicate column names prevent cursor creation" {
+		t.Errorf("pagination_reason = %q, want %q", reason, "duplicate column names prevent cursor creation")
+	}
 }

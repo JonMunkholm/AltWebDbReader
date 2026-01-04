@@ -65,6 +65,42 @@ func TestValidate_ValidQueries(t *testing.T) {
 			input:    "SELECT * FROM user_updates",
 			expected: "SELECT * FROM user_updates",
 		},
+		// Leading comments
+		{
+			name:     "line comment before SELECT",
+			input:    "-- Find active users\nSELECT * FROM users WHERE active = true",
+			expected: "-- Find active users\nSELECT * FROM users WHERE active = true",
+		},
+		{
+			name:     "block comment before SELECT",
+			input:    "/* Get user data */ SELECT * FROM users",
+			expected: "/* Get user data */ SELECT * FROM users",
+		},
+		{
+			name:     "multiple line comments before SELECT",
+			input:    "-- Comment 1\n-- Comment 2\nSELECT * FROM users",
+			expected: "-- Comment 1\n-- Comment 2\nSELECT * FROM users",
+		},
+		{
+			name:     "nested block comments before SELECT",
+			input:    "/* outer /* inner */ outer */ SELECT 1",
+			expected: "/* outer /* inner */ outer */ SELECT 1",
+		},
+		{
+			name:     "mixed comments before SELECT",
+			input:    "-- line\n/* block */ -- another line\nSELECT * FROM users",
+			expected: "-- line\n/* block */ -- another line\nSELECT * FROM users",
+		},
+		{
+			name:     "line comment before WITH (CTE)",
+			input:    "-- CTE query\nWITH cte AS (SELECT 1) SELECT * FROM cte",
+			expected: "-- CTE query\nWITH cte AS (SELECT 1) SELECT * FROM cte",
+		},
+		{
+			name:     "whitespace and comment before SELECT",
+			input:    "   \n  -- comment\n  SELECT 1",
+			expected: "-- comment\n  SELECT 1",
+		},
 	}
 
 	for _, tt := range tests {
@@ -162,6 +198,28 @@ func TestValidate_InvalidQueries(t *testing.T) {
 			expectedErr: ErrMultipleStatements,
 		},
 
+		// Comment-only queries (no actual statement)
+		{
+			name:        "only line comment",
+			input:       "-- just a comment",
+			expectedErr: ErrNotSelectQuery,
+		},
+		{
+			name:        "only block comment",
+			input:       "/* just a comment */",
+			expectedErr: ErrNotSelectQuery,
+		},
+		{
+			name:        "comment before INSERT (still invalid)",
+			input:       "-- sneaky\nINSERT INTO users VALUES (1)",
+			expectedErr: ErrNotSelectQuery,
+		},
+		{
+			name:        "comment before DELETE (still invalid)",
+			input:       "/* try to hide */ DELETE FROM users",
+			expectedErr: ErrNotSelectQuery,
+		},
+
 		// Additional dangerous keywords
 		{
 			name:        "GRANT statement hidden in SELECT",
@@ -225,6 +283,123 @@ func TestValidate_EdgeCases(t *testing.T) {
 			}
 			if !tt.shouldPass && err == nil {
 				t.Errorf("Validate(%q) expected error, got nil", tt.input)
+			}
+		})
+	}
+}
+
+// =============================================================================
+// skipLeadingCommentsAndWhitespace Tests
+// =============================================================================
+
+func TestSkipLeadingCommentsAndWhitespace(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		expected string
+	}{
+		// No comments
+		{
+			name:     "no comments or whitespace",
+			input:    "SELECT 1",
+			expected: "SELECT 1",
+		},
+		{
+			name:     "only leading whitespace",
+			input:    "   SELECT 1",
+			expected: "SELECT 1",
+		},
+
+		// Line comments
+		{
+			name:     "line comment with newline",
+			input:    "-- comment\nSELECT 1",
+			expected: "SELECT 1",
+		},
+		{
+			name:     "line comment without trailing newline",
+			input:    "-- comment",
+			expected: "",
+		},
+		{
+			name:     "multiple line comments",
+			input:    "-- first\n-- second\nSELECT 1",
+			expected: "SELECT 1",
+		},
+
+		// Block comments
+		{
+			name:     "simple block comment",
+			input:    "/* comment */ SELECT 1",
+			expected: "SELECT 1",
+		},
+		{
+			name:     "nested block comments",
+			input:    "/* outer /* inner */ still outer */ SELECT 1",
+			expected: "SELECT 1",
+		},
+		{
+			name:     "deeply nested block comments",
+			input:    "/* a /* b /* c */ b */ a */ SELECT 1",
+			expected: "SELECT 1",
+		},
+		{
+			name:     "unclosed block comment",
+			input:    "/* never closed",
+			expected: "",
+		},
+
+		// Mixed
+		{
+			name:     "whitespace then line comment",
+			input:    "  \n  -- comment\n  SELECT 1",
+			expected: "SELECT 1",
+		},
+		{
+			name:     "line comment then block comment",
+			input:    "-- line\n/* block */ SELECT 1",
+			expected: "SELECT 1",
+		},
+		{
+			name:     "block comment then line comment",
+			input:    "/* block */\n-- line\nSELECT 1",
+			expected: "SELECT 1",
+		},
+
+		// Edge cases
+		{
+			name:     "empty string",
+			input:    "",
+			expected: "",
+		},
+		{
+			name:     "only whitespace",
+			input:    "   \n\t  ",
+			expected: "",
+		},
+		{
+			name:     "dash but not comment",
+			input:    "-SELECT 1",
+			expected: "-SELECT 1",
+		},
+		{
+			name:     "slash but not comment",
+			input:    "/SELECT 1",
+			expected: "/SELECT 1",
+		},
+		{
+			name:     "comment-like inside statement preserved",
+			input:    "SELECT '-- not a comment' FROM t",
+			expected: "SELECT '-- not a comment' FROM t",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := skipLeadingCommentsAndWhitespace(tt.input)
+			if result != tt.expected {
+				t.Errorf("skipLeadingCommentsAndWhitespace(%q) = %q, want %q",
+					tt.input, result, tt.expected)
 			}
 		})
 	}

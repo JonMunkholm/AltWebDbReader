@@ -48,6 +48,10 @@ type Meta struct {
 	HasMore    bool   `json:"has_more,omitempty"`
 	Count      int    `json:"count,omitempty"`
 
+	// Pagination unavailability fields (explains why pagination cannot continue)
+	PaginationDisabled bool   `json:"pagination_disabled,omitempty"`
+	PaginationReason   string `json:"pagination_reason,omitempty"`
+
 	// Query response fields
 	RowCount  int     `json:"row_count,omitempty"`
 	QueryTime float64 `json:"query_time_ms,omitempty"`

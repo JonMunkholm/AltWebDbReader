@@ -96,6 +96,9 @@ func (h *Handler) Query(w http.ResponseWriter, r *http.Request) {
 
 	hasMore := false
 	var lastRow map[string]any
+	var cursorDisabled bool
+	var cursorDisabledReason string
+
 	for result.Next() {
 		if len(data.Rows) >= limit {
 			hasMore = true
@@ -123,6 +126,8 @@ func (h *Handler) Query(w http.ResponseWriter, r *http.Request) {
 					"duplicate_columns", duplicates,
 					"hint", "use column aliases (e.g., SELECT a.id AS a_id, b.id AS b_id)")
 				orderBy = nil // Disable cursor creation
+				cursorDisabled = true
+				cursorDisabledReason = "duplicate column names prevent cursor creation; use column aliases (e.g., SELECT a.id AS a_id, b.id AS b_id)"
 			} else {
 				lastRow = rowMap
 			}
@@ -155,6 +160,12 @@ func (h *Handler) Query(w http.ResponseWriter, r *http.Request) {
 		if nextCursor != nil {
 			meta.NextCursor = cursor.Encode(nextCursor)
 		}
+	}
+
+	// Inform client when pagination is unavailable despite more data existing
+	if hasMore && cursorDisabled {
+		meta.PaginationDisabled = true
+		meta.PaginationReason = cursorDisabledReason
 	}
 
 	response.Write(w, http.StatusOK, response.OKWithMeta(data, meta))

@@ -902,6 +902,192 @@ func TestSchemaRefresh_Error(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
+// Schema Comment Filtering Tests
+// -----------------------------------------------------------------------------
+
+func TestSchema_CommentsFilteredByDefault(t *testing.T) {
+	// Tables with sensitive comments
+	tables := []schema.Table{
+		{
+			Name: "users",
+			Columns: []schema.Column{
+				{Name: "id", Type: "integer", IsPK: true},
+				{Name: "password", Type: "text", Comment: "Default password: admin123"},
+				{Name: "ssn", Type: "text", Comment: "Contains SSN data - encrypt!"},
+			},
+		},
+	}
+
+	h, _, cleanup := setupTestHandlerWithSchema(t, tables)
+	defer cleanup()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/schema", nil)
+	rr := httptest.NewRecorder()
+
+	h.Schema(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Errorf("expected status %d, got %d: %s", http.StatusOK, rr.Code, rr.Body.String())
+	}
+
+	resp := parseResponse(t, rr.Body.Bytes())
+	if !resp.Success {
+		t.Errorf("expected success=true, got error: %+v", resp.Error)
+	}
+
+	// Verify comments are stripped (default behavior)
+	// Note: schema structs use Go's default JSON encoding (capitalized field names)
+	data := resp.Data.(map[string]interface{})
+	tablesData := data["tables"].([]interface{})
+	table := tablesData[0].(map[string]interface{})
+	columns := table["Columns"].([]interface{})
+
+	for _, col := range columns {
+		colMap := col.(map[string]interface{})
+		comment, ok := colMap["Comment"].(string)
+		if ok && comment != "" {
+			t.Errorf("expected empty comment for column %s, got %q", colMap["Name"], comment)
+		}
+	}
+}
+
+func TestSchema_CommentsIncludedWhenEnabled(t *testing.T) {
+	// Create handler with comments enabled
+	db, _, err := sqlmock.New(sqlmock.MonitorPingsOption(true))
+	if err != nil {
+		t.Fatalf("failed to create sqlmock: %v", err)
+	}
+	defer db.Close()
+
+	cfg := &config.Config{
+		Query: config.QueryConfig{
+			DefaultLimit:        100,
+			MaxLimit:            1000,
+			MaxExportRows:       100000,
+			Timeout:             5 * time.Second,
+			DefaultExampleQuery: "SELECT 1;",
+		},
+		Timeouts: config.TimeoutConfig{
+			SchemaLoad:          10 * time.Second,
+			LLMGeneration:       30 * time.Second,
+			ShutdownGracePeriod: 5 * time.Second,
+		},
+		SchemaEndpoint: config.SchemaEndpointConfig{
+			IncludeComments: true, // Enable comments
+		},
+	}
+	tmpl := testTemplate()
+	schemaCache := schema.NewCache()
+
+	// Add tables with comments
+	schemaCache.Tables = []schema.Table{
+		{
+			Name: "users",
+			Columns: []schema.Column{
+				{Name: "id", Type: "integer", IsPK: true},
+				{Name: "email", Type: "text", Comment: "User email address"},
+			},
+		},
+	}
+	schemaCache.LastRefresh = time.Now()
+
+	h := NewHandler(db, tmpl, schemaCache, nil, cfg)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/schema", nil)
+	rr := httptest.NewRecorder()
+
+	h.Schema(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Errorf("expected status %d, got %d: %s", http.StatusOK, rr.Code, rr.Body.String())
+	}
+
+	// Note: schema structs use Go's default JSON encoding (capitalized field names)
+	resp := parseResponse(t, rr.Body.Bytes())
+	data := resp.Data.(map[string]interface{})
+	tablesData := data["tables"].([]interface{})
+	table := tablesData[0].(map[string]interface{})
+	columns := table["Columns"].([]interface{})
+
+	// Find email column and verify comment is present
+	for _, col := range columns {
+		colMap := col.(map[string]interface{})
+		if colMap["Name"] == "email" {
+			comment, ok := colMap["Comment"].(string)
+			if !ok || comment != "User email address" {
+				t.Errorf("expected comment 'User email address', got %q", comment)
+			}
+			return
+		}
+	}
+	t.Error("email column not found in response")
+}
+
+func TestFilterSchemaComments_RemovesComments(t *testing.T) {
+	tables := []schema.Table{
+		{
+			Name: "users",
+			Columns: []schema.Column{
+				{Name: "id", Type: "integer", Comment: "Primary key"},
+				{Name: "secret", Type: "text", Comment: "Sensitive data here"},
+			},
+		},
+		{
+			Name: "orders",
+			Columns: []schema.Column{
+				{Name: "id", Type: "integer"},
+				{Name: "total", Type: "numeric", Comment: "Price in cents"},
+			},
+		},
+	}
+
+	// Test with comments disabled (default)
+	filtered := filterSchemaComments(tables, false)
+
+	for _, table := range filtered {
+		for _, col := range table.Columns {
+			if col.Comment != "" {
+				t.Errorf("expected empty comment for %s.%s, got %q", table.Name, col.Name, col.Comment)
+			}
+		}
+	}
+}
+
+func TestFilterSchemaComments_PreservesComments(t *testing.T) {
+	tables := []schema.Table{
+		{
+			Name: "users",
+			Columns: []schema.Column{
+				{Name: "id", Type: "integer", Comment: "Primary key"},
+				{Name: "email", Type: "text", Comment: "User email"},
+			},
+		},
+	}
+
+	// Test with comments enabled
+	filtered := filterSchemaComments(tables, true)
+
+	if filtered[0].Columns[0].Comment != "Primary key" {
+		t.Errorf("expected comment 'Primary key', got %q", filtered[0].Columns[0].Comment)
+	}
+	if filtered[0].Columns[1].Comment != "User email" {
+		t.Errorf("expected comment 'User email', got %q", filtered[0].Columns[1].Comment)
+	}
+}
+
+func TestFilterSchemaComments_EmptyTables(t *testing.T) {
+	var tables []schema.Table
+
+	// Should not panic on empty/nil slice
+	filtered := filterSchemaComments(tables, false)
+
+	// Nil input returns nil (which is fine for JSON serialization as empty array)
+	if len(filtered) != 0 {
+		t.Errorf("expected 0 tables, got %d", len(filtered))
+	}
+}
+
+// -----------------------------------------------------------------------------
 // Health Handler Tests
 // -----------------------------------------------------------------------------
 
@@ -1562,6 +1748,17 @@ func TestQuery_DuplicateColumnsDisablesCursor(t *testing.T) {
 	}
 	if resp.Meta.NextCursor != "" {
 		t.Errorf("expected no cursor when duplicate columns exist, got %s", resp.Meta.NextCursor)
+	}
+
+	// Verify pagination_disabled and pagination_reason are set to inform the client
+	if !resp.Meta.PaginationDisabled {
+		t.Error("expected pagination_disabled=true when cursor creation fails")
+	}
+	if resp.Meta.PaginationReason == "" {
+		t.Error("expected pagination_reason to explain why pagination is unavailable")
+	}
+	if !strings.Contains(resp.Meta.PaginationReason, "duplicate column") {
+		t.Errorf("expected pagination_reason to mention duplicate columns, got: %s", resp.Meta.PaginationReason)
 	}
 
 	if err := mock.ExpectationsWereMet(); err != nil {

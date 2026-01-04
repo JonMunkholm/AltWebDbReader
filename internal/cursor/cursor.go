@@ -233,11 +233,23 @@ type OrderByInfo struct {
 // ParseOrderBy extracts ORDER BY columns and their sort directions from a SQL query.
 // Returns nil if:
 //   - No ORDER BY clause is found
-//   - The query is too complex to safely parse (contains subqueries)
+//   - The query is too complex to safely parse (see below)
 //   - ORDER BY uses expressions we can't handle
 //
-// This function is intentionally conservative: it returns nil for complex queries
-// rather than risk incorrect parsing. Cursor pagination will be disabled for such queries.
+// Query complexity rules:
+//   - Simple queries: Fully supported
+//   - CTEs (WITH ... SELECT): Supported - the final SELECT's ORDER BY is parsed
+//   - Subqueries in non-CTE queries: Not supported - ORDER BY parsing is unreliable
+//   - CTEs with nested subqueries: Not supported - too complex to safely parse
+//
+// Examples of supported queries:
+//   - SELECT * FROM users ORDER BY id
+//   - SELECT * FROM users ORDER BY created_at DESC, id ASC
+//   - WITH active AS (SELECT * FROM users WHERE active) SELECT * FROM active ORDER BY id
+//
+// Examples of unsupported queries (returns nil):
+//   - SELECT * FROM (SELECT * FROM t ORDER BY x) sub ORDER BY y
+//   - WITH cte AS (...) SELECT * FROM (SELECT ...) sub ORDER BY id
 //
 // Handles common patterns:
 //   - ORDER BY id
@@ -295,27 +307,39 @@ func ParseOrderBy(query string) *OrderByInfo {
 
 // isComplexQuery returns true if the query has complexity that makes
 // ORDER BY parsing unreliable. This includes:
-//   - Subqueries (multiple SELECT statements)
-//   - CTEs (WITH clauses)
+//   - Non-CTE queries with subqueries (multiple SELECT statements)
+//   - CTEs with subqueries in the final SELECT
 //
-// We intentionally disable cursor pagination for these queries rather than
-// risk incorrect parsing.
+// Simple CTEs like "WITH cte AS (...) SELECT * FROM cte ORDER BY id" are NOT
+// considered complex because their ORDER BY is at depth 0 and safe to parse.
+// The CTE definition's SELECT is inside parentheses (depth > 0) and doesn't
+// interfere with finding the outer ORDER BY.
 func isComplexQuery(query string) bool {
-	// Multiple SELECTs indicate subqueries.
-	// Use lexical counting to avoid false positives from table/column names
-	// like "user_selection" or string literals like "WHERE status = 'select'"
-	selectCount := countKeyword(query, "select")
-	if selectCount > 1 {
-		return true
-	}
-
-	// CTEs start with WITH - check using lexical parsing
 	trimmed := strings.TrimSpace(strings.ToLower(query))
-	if strings.HasPrefix(trimmed, "with ") || strings.HasPrefix(trimmed, "with\t") || strings.HasPrefix(trimmed, "with\n") {
-		return true
+
+	// Check if this is a CTE (starts with WITH)
+	isCTE := strings.HasPrefix(trimmed, "with ") ||
+		strings.HasPrefix(trimmed, "with\t") ||
+		strings.HasPrefix(trimmed, "with\n")
+
+	if isCTE {
+		// For CTEs, find the final SELECT (first SELECT at depth 0) and check
+		// if there are any additional SELECTs after it. Additional SELECTs
+		// indicate subqueries in the final SELECT or UNION constructs.
+		finalSelectPos := findOuterKeyword(query, "select")
+		if finalSelectPos < 0 {
+			return true // No SELECT at depth 0 - malformed, treat as complex
+		}
+
+		// Check for SELECTs after the final SELECT keyword
+		restOfQuery := query[finalSelectPos+len("select"):]
+		extraSelects := countKeyword(restOfQuery, "select")
+		return extraSelects > 0
 	}
 
-	return false
+	// Non-CTE: multiple SELECTs indicate subqueries
+	selectCount := countKeyword(query, "select")
+	return selectCount > 1
 }
 
 // countKeyword counts occurrences of a keyword outside of string literals,
@@ -358,6 +382,139 @@ func countKeyword(query string, keyword string) int {
 
 		// Match keyword with word boundary checks
 		if i+keywordLen <= len(lowerQuery) && lowerQuery[i:i+keywordLen] == keyword {
+			// Verify word boundary before
+			if i > 0 && isWordChar(lowerQuery[i-1]) {
+				continue
+			}
+			// Verify word boundary after
+			if i+keywordLen < len(lowerQuery) && isWordChar(lowerQuery[i+keywordLen]) {
+				continue
+			}
+			count++
+		}
+	}
+
+	return count
+}
+
+// findFirstKeywordAtDepth0 finds the position of the first occurrence of a keyword
+// at parenthesis depth 0, outside of string literals.
+//
+// Used for CTE analysis to find the final SELECT statement (which is at depth 0,
+// while SELECTs in CTE definitions are inside parentheses at depth > 0).
+//
+// The keyword parameter should be lowercase.
+// Returns -1 if not found.
+func findFirstKeywordAtDepth0(query string, keyword string) int {
+	lowerQuery := strings.ToLower(query)
+	keywordLen := len(keyword)
+	depth := 0
+
+	inString := ' ' // Quote character if in string, space otherwise
+
+	for i := 0; i < len(lowerQuery); i++ {
+		ch := lowerQuery[i]
+
+		// Handle string literals
+		if inString != ' ' {
+			if ch == byte(inString) {
+				// Check for escaped quote (doubled quote in SQL)
+				if i+1 < len(lowerQuery) && lowerQuery[i+1] == byte(inString) {
+					i++ // Skip the escaped quote
+					continue
+				}
+				inString = ' ' // End of string
+			}
+			continue
+		}
+
+		// Check for start of string literal
+		if ch == '\'' || ch == '"' {
+			inString = rune(ch)
+			continue
+		}
+
+		// Track parenthesis depth
+		if ch == '(' {
+			depth++
+			continue
+		}
+		if ch == ')' {
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+
+		// Only match at depth 0
+		if depth == 0 && i+keywordLen <= len(lowerQuery) && lowerQuery[i:i+keywordLen] == keyword {
+			// Verify word boundary before
+			if i > 0 && isWordChar(lowerQuery[i-1]) {
+				continue
+			}
+			// Verify word boundary after
+			if i+keywordLen < len(lowerQuery) && isWordChar(lowerQuery[i+keywordLen]) {
+				continue
+			}
+			return i
+		}
+	}
+
+	return -1
+}
+
+// countKeywordAtDepth0 counts occurrences of a keyword at parenthesis depth 0,
+// outside of string literals. This is stricter than countKeyword which counts
+// at any depth.
+//
+// Used for CTE analysis where we only care about the outer SELECT statements,
+// not the SELECT statements inside CTE definitions (which are in parentheses).
+//
+// The keyword parameter should be lowercase.
+func countKeywordAtDepth0(query string, keyword string) int {
+	lowerQuery := strings.ToLower(query)
+	keywordLen := len(keyword)
+	count := 0
+	depth := 0
+
+	inString := ' ' // Quote character if in string, space otherwise
+
+	for i := 0; i < len(lowerQuery); i++ {
+		ch := lowerQuery[i]
+
+		// Handle string literals
+		if inString != ' ' {
+			if ch == byte(inString) {
+				// Check for escaped quote (doubled quote in SQL)
+				if i+1 < len(lowerQuery) && lowerQuery[i+1] == byte(inString) {
+					i++ // Skip the escaped quote
+					continue
+				}
+				inString = ' ' // End of string
+			}
+			continue
+		}
+
+		// Check for start of string literal
+		if ch == '\'' || ch == '"' {
+			inString = rune(ch)
+			continue
+		}
+
+		// Track parenthesis depth
+		if ch == '(' {
+			depth++
+			continue
+		}
+		if ch == ')' {
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+
+		// Only count at depth 0
+		if depth == 0 && i+keywordLen <= len(lowerQuery) && lowerQuery[i:i+keywordLen] == keyword {
 			// Verify word boundary before
 			if i > 0 && isWordChar(lowerQuery[i-1]) {
 				continue
@@ -764,30 +921,288 @@ func InjectWhereClause(query string, c *Cursor) (string, []any) {
 	return beforeOrderBy + " WHERE " + whereClause + " " + afterOrderBy, values
 }
 
-// placeholderRegex matches PostgreSQL-style $N placeholders.
-var placeholderRegex = regexp.MustCompile(`\$(\d+)`)
-
-// findMaxPlaceholder returns the highest $N placeholder number in the query.
+// findMaxPlaceholder returns the highest $N placeholder number in the query,
+// only counting placeholders outside of strings, comments, and dollar-quoted strings.
+//
+// This correctly handles:
+//   - Single-quoted strings: '$1 price' is NOT a placeholder
+//   - Double-quoted identifiers: "$1" is NOT a placeholder
+//   - Line comments: -- $1 is NOT a placeholder
+//   - Block comments: /* $1 */ is NOT a placeholder
+//   - Dollar-quoted strings: $$contains $1$$ is NOT a placeholder
 func findMaxPlaceholder(query string) int {
-	matches := placeholderRegex.FindAllStringSubmatch(query, -1)
 	max := 0
-	for _, m := range matches {
-		var n int
-		fmt.Sscanf(m[1], "%d", &n)
-		if n > max {
-			max = n
+
+	// Track lexical context using the same state machine as findOuterKeyword
+	inString := false       // Inside single-quoted string literal
+	inIdent := false        // Inside double-quoted identifier
+	inLineComment := false  // Inside -- comment
+	inBlockComment := false // Inside /* */ comment
+	inDollarQuote := false  // Inside PostgreSQL $tag$...$tag$ string
+	dollarTag := ""         // The tag between $ delimiters
+
+	for i := 0; i < len(query); i++ {
+		c := query[i]
+
+		// Handle line comment state
+		if inLineComment {
+			if c == '\n' {
+				inLineComment = false
+			}
+			continue
+		}
+
+		// Handle block comment state
+		if inBlockComment {
+			if c == '*' && i+1 < len(query) && query[i+1] == '/' {
+				inBlockComment = false
+				i++ // Skip the closing /
+			}
+			continue
+		}
+
+		// Handle single-quoted string state
+		if inString {
+			if c == '\'' {
+				if i+1 < len(query) && query[i+1] == '\'' {
+					i++ // Skip escaped quote
+				} else {
+					inString = false
+				}
+			}
+			continue
+		}
+
+		// Handle double-quoted identifier state
+		if inIdent {
+			if c == '"' {
+				if i+1 < len(query) && query[i+1] == '"' {
+					i++ // Skip escaped quote
+				} else {
+					inIdent = false
+				}
+			}
+			continue
+		}
+
+		// Handle PostgreSQL dollar-quoted string state
+		if inDollarQuote {
+			if c == '$' && matchesDollarTag(query, i, dollarTag) {
+				inDollarQuote = false
+				i += len(dollarTag) + 1 // Skip past $tag$
+			}
+			continue
+		}
+
+		// Check for dollar quote start or placeholder
+		if c == '$' {
+			// First check if it's a dollar quote delimiter
+			tag, end := extractDollarTag(query, i)
+			if end > i {
+				inDollarQuote = true
+				dollarTag = tag
+				i = end // After loop increment, we'll be past the opening $tag$
+				continue
+			}
+
+			// Not a dollar quote - check if it's a placeholder $N
+			n, digitEnd := extractPlaceholderNumber(query, i)
+			if n > 0 && n > max {
+				max = n
+			}
+			if digitEnd > i {
+				i = digitEnd - 1 // -1 because loop will increment
+			}
+			continue
+		}
+
+		// State transitions from normal parsing mode
+		switch c {
+		case '\'':
+			inString = true
+		case '"':
+			inIdent = true
+		case '-':
+			if i+1 < len(query) && query[i+1] == '-' {
+				inLineComment = true
+				i++ // Skip second -
+			}
+		case '/':
+			if i+1 < len(query) && query[i+1] == '*' {
+				inBlockComment = true
+				i++ // Skip *
+			}
 		}
 	}
+
 	return max
 }
 
-// renumberPlaceholders adjusts $N placeholders by adding an offset.
+// extractPlaceholderNumber extracts the number from a $N placeholder at position pos.
+// Returns the number and the position after the last digit.
+// Returns (0, pos) if there's no valid placeholder at pos.
+func extractPlaceholderNumber(s string, pos int) (int, int) {
+	if pos >= len(s) || s[pos] != '$' {
+		return 0, pos
+	}
+
+	// Read digits after $
+	start := pos + 1
+	end := start
+	for end < len(s) && s[end] >= '0' && s[end] <= '9' {
+		end++
+	}
+
+	if end == start {
+		return 0, pos // No digits found
+	}
+
+	var n int
+	fmt.Sscanf(s[start:end], "%d", &n)
+	return n, end
+}
+
+// renumberPlaceholders adjusts $N placeholders by adding an offset,
+// only modifying placeholders outside of strings, comments, and dollar-quoted strings.
+//
+// This correctly preserves:
+//   - Single-quoted strings: '$1 price' stays as '$1 price'
+//   - Double-quoted identifiers: "$1" stays as "$1"
+//   - Line comments: -- $1 stays as -- $1
+//   - Block comments: /* $1 */ stays as /* $1 */
+//   - Dollar-quoted strings: $$contains $1$$ stays as $$contains $1$$
 func renumberPlaceholders(clause string, offset int) string {
-	return placeholderRegex.ReplaceAllStringFunc(clause, func(match string) string {
-		var n int
-		fmt.Sscanf(match[1:], "%d", &n)
-		return fmt.Sprintf("$%d", n+offset)
-	})
+	var result strings.Builder
+	result.Grow(len(clause) + 16) // Pre-allocate with some extra space
+
+	// Track lexical context using the same state machine as findOuterKeyword
+	inString := false       // Inside single-quoted string literal
+	inIdent := false        // Inside double-quoted identifier
+	inLineComment := false  // Inside -- comment
+	inBlockComment := false // Inside /* */ comment
+	inDollarQuote := false  // Inside PostgreSQL $tag$...$tag$ string
+	dollarTag := ""         // The tag between $ delimiters
+
+	for i := 0; i < len(clause); i++ {
+		c := clause[i]
+
+		// Handle line comment state
+		if inLineComment {
+			result.WriteByte(c)
+			if c == '\n' {
+				inLineComment = false
+			}
+			continue
+		}
+
+		// Handle block comment state
+		if inBlockComment {
+			result.WriteByte(c)
+			if c == '*' && i+1 < len(clause) && clause[i+1] == '/' {
+				inBlockComment = false
+				i++
+				result.WriteByte('/') // Write closing /
+			}
+			continue
+		}
+
+		// Handle single-quoted string state
+		if inString {
+			result.WriteByte(c)
+			if c == '\'' {
+				if i+1 < len(clause) && clause[i+1] == '\'' {
+					i++
+					result.WriteByte('\'') // Write escaped quote
+				} else {
+					inString = false
+				}
+			}
+			continue
+		}
+
+		// Handle double-quoted identifier state
+		if inIdent {
+			result.WriteByte(c)
+			if c == '"' {
+				if i+1 < len(clause) && clause[i+1] == '"' {
+					i++
+					result.WriteByte('"') // Write escaped quote
+				} else {
+					inIdent = false
+				}
+			}
+			continue
+		}
+
+		// Handle PostgreSQL dollar-quoted string state
+		if inDollarQuote {
+			result.WriteByte(c)
+			if c == '$' && matchesDollarTag(clause, i, dollarTag) {
+				// Write the rest of the closing tag
+				for j := 1; j <= len(dollarTag)+1; j++ {
+					result.WriteByte(clause[i+j])
+				}
+				inDollarQuote = false
+				i += len(dollarTag) + 1 // Skip past $tag$
+			}
+			continue
+		}
+
+		// Check for dollar quote start or placeholder
+		if c == '$' {
+			// First check if it's a dollar quote delimiter
+			tag, end := extractDollarTag(clause, i)
+			if end > i {
+				// Write the opening $tag$
+				result.WriteString(clause[i : end+1])
+				inDollarQuote = true
+				dollarTag = tag
+				i = end // After loop increment, we'll be past the opening $tag$
+				continue
+			}
+
+			// Not a dollar quote - check if it's a placeholder $N
+			n, digitEnd := extractPlaceholderNumber(clause, i)
+			if n > 0 {
+				// Renumber and write the placeholder
+				result.WriteString(fmt.Sprintf("$%d", n+offset))
+				i = digitEnd - 1 // -1 because loop will increment
+				continue
+			}
+
+			// Just a $ character, not a placeholder
+			result.WriteByte(c)
+			continue
+		}
+
+		// State transitions from normal parsing mode
+		switch c {
+		case '\'':
+			inString = true
+			result.WriteByte(c)
+		case '"':
+			inIdent = true
+			result.WriteByte(c)
+		case '-':
+			result.WriteByte(c)
+			if i+1 < len(clause) && clause[i+1] == '-' {
+				inLineComment = true
+				i++
+				result.WriteByte('-') // Write second -
+			}
+		case '/':
+			result.WriteByte(c)
+			if i+1 < len(clause) && clause[i+1] == '*' {
+				inBlockComment = true
+				i++
+				result.WriteByte('*') // Write *
+			}
+		default:
+			result.WriteByte(c)
+		}
+	}
+
+	return result.String()
 }
 
 // findOrderByIndex returns the position of ORDER BY in the query at depth 0.
