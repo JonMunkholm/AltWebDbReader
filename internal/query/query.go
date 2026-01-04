@@ -42,8 +42,8 @@ var (
 	// ErrEmptyQuery indicates the query string was empty or whitespace-only.
 	ErrEmptyQuery = fmt.Errorf("query is required")
 
-	// ErrNotSelectQuery indicates the query doesn't start with SELECT or WITH.
-	ErrNotSelectQuery = fmt.Errorf("only SELECT / CTE queries are allowed")
+	// ErrNotSelectQuery indicates the query doesn't start with a read-only statement.
+	ErrNotSelectQuery = fmt.Errorf("only read-only queries are allowed (SELECT, WITH, EXPLAIN, SHOW)")
 
 	// ErrDangerousKeyword indicates the query contains a forbidden SQL keyword.
 	// This is a secondary defense; the primary defense is read-only transactions.
@@ -325,11 +325,19 @@ func Validate(raw string) (string, error) {
 		return "", ErrEmptyQuery
 	}
 
-	// First-pass filter: must start with SELECT or WITH
+	// First-pass filter: must start with a read-only statement
 	// Skip leading comments to find the actual statement start
 	queryStart := skipLeadingCommentsAndWhitespace(query)
 	lowerStart := strings.ToLower(queryStart)
-	if !strings.HasPrefix(lowerStart, "select") && !strings.HasPrefix(lowerStart, "with") {
+	validPrefixes := []string{"select", "with", "explain", "show"}
+	hasValidPrefix := false
+	for _, prefix := range validPrefixes {
+		if strings.HasPrefix(lowerStart, prefix) {
+			hasValidPrefix = true
+			break
+		}
+	}
+	if !hasValidPrefix {
 		return "", ErrNotSelectQuery
 	}
 

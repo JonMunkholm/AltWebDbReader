@@ -85,7 +85,16 @@ type Config struct {
 	//   - Behind Cloudflare: []string{} then add their IP ranges (see https://www.cloudflare.com/ips/)
 	//   - Behind AWS ELB: []string{} then add VPC CIDR (e.g., "10.0.0.0/8")
 	TrustedProxies []string
+
+	// MaxClients limits the number of tracked client IPs to prevent memory exhaustion.
+	// When the limit is reached, a random existing entry is evicted to make room.
+	// Set to 0 to disable the limit (not recommended for public-facing services).
+	// Default: 100,000 clients (~4MB memory).
+	MaxClients int
 }
+
+// DefaultMaxClients is the default maximum number of tracked client IPs.
+const DefaultMaxClients = 100000
 
 // DefaultConfig returns settings suitable for general API endpoints.
 // Rate limit: 60 requests per minute with a burst of 10.
@@ -94,6 +103,7 @@ func DefaultConfig() Config {
 	return Config{
 		RequestsPerMinute: 60,
 		BurstSize:         10,
+		MaxClients:        DefaultMaxClients,
 		// TrustedProxies intentionally empty - secure by default
 	}
 }
@@ -106,6 +116,7 @@ func StrictConfig() Config {
 	return Config{
 		RequestsPerMinute: 10,
 		BurstSize:         3,
+		MaxClients:        DefaultMaxClients,
 		// TrustedProxies intentionally empty - secure by default
 	}
 }
@@ -174,12 +185,13 @@ func (t *trustedNetworks) isEmpty() bool {
 }
 
 type limiter struct {
-	mu      sync.Mutex
-	clients map[string]*bucket
-	rate    float64 // tokens per second
-	burst   int
-	trusted *trustedNetworks
-	done    chan struct{} // signals cleanup goroutine to stop
+	mu         sync.Mutex
+	clients    map[string]*bucket
+	rate       float64 // tokens per second
+	burst      int
+	maxClients int
+	trusted    *trustedNetworks
+	done       chan struct{} // signals cleanup goroutine to stop
 }
 
 type bucket struct {
@@ -220,11 +232,12 @@ func New(cfg Config) func(http.Handler) http.Handler {
 //	router.Use(middleware)
 func NewWithContext(ctx context.Context, cfg Config) func(http.Handler) http.Handler {
 	l := &limiter{
-		clients: make(map[string]*bucket),
-		rate:    float64(cfg.RequestsPerMinute) / 60.0,
-		burst:   cfg.BurstSize,
-		trusted: parseTrustedProxies(cfg.TrustedProxies),
-		done:    make(chan struct{}),
+		clients:    make(map[string]*bucket),
+		rate:       float64(cfg.RequestsPerMinute) / 60.0,
+		burst:      cfg.BurstSize,
+		maxClients: cfg.MaxClients,
+		trusted:    parseTrustedProxies(cfg.TrustedProxies),
+		done:       make(chan struct{}),
 	}
 
 	go l.cleanup(ctx)
@@ -253,6 +266,13 @@ func (l *limiter) allow(key string) bool {
 	now := time.Now()
 	b, exists := l.clients[key]
 	if !exists {
+		// Evict a random entry if at capacity (prevents memory exhaustion)
+		if l.maxClients > 0 && len(l.clients) >= l.maxClients {
+			for k := range l.clients {
+				delete(l.clients, k)
+				break // Map iteration is random in Go; delete just one
+			}
+		}
 		l.clients[key] = &bucket{tokens: float64(l.burst) - 1, lastCheck: now}
 		return true
 	}

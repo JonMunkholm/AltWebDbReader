@@ -323,7 +323,7 @@ func TestQuery_NotSelectQuery(t *testing.T) {
 	h, _, cleanup := setupTestHandler(t)
 	defer cleanup()
 
-	body := `{"query": "EXPLAIN SELECT * FROM users"}`
+	body := `{"query": "DELETE FROM users"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/query", strings.NewReader(body))
 	rr := httptest.NewRecorder()
 

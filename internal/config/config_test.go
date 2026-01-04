@@ -147,6 +147,7 @@ func TestValidate_ValidConfig(t *testing.T) {
 			DefaultExampleQuery: "SELECT 1",
 		},
 		Timeouts: TimeoutConfig{
+			Startup:             10 * time.Second,
 			SchemaLoad:          30 * time.Second,
 			LLMGeneration:       60 * time.Second,
 			ShutdownGracePeriod: 10 * time.Second,
@@ -554,6 +555,7 @@ func validConfig() *Config {
 			DefaultExampleQuery: "SELECT 1",
 		},
 		Timeouts: TimeoutConfig{
+			Startup:             10 * time.Second,
 			SchemaLoad:          30 * time.Second,
 			LLMGeneration:       60 * time.Second,
 			ShutdownGracePeriod: 10 * time.Second,

@@ -52,7 +52,7 @@ func (h *Handler) SchemaRefresh(w http.ResponseWriter, r *http.Request) {
 
 	if err := h.schema.Load(ctx, h.db); err != nil {
 		userErr := errors.SanitizeDBError(err)
-		response.Write(w, http.StatusInternalServerError, response.Err(response.CodeInternalError, userErr.Message))
+		response.Write(w, userErr.StatusCode, response.Err(userErr.Code, userErr.Message))
 		return
 	}
 

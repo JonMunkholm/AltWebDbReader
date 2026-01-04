@@ -69,7 +69,10 @@ func New(cfg *config.Config, indexHTML string) (*App, error) {
 	db.SetConnMaxLifetime(cfg.DB.ConnMaxLifetime)
 	db.SetConnMaxIdleTime(cfg.DB.ConnMaxIdleTime)
 
-	if err := db.Ping(); err != nil {
+	// Verify database connection with timeout
+	pingCtx, pingCancel := context.WithTimeout(context.Background(), cfg.Timeouts.Startup)
+	defer pingCancel()
+	if err := db.PingContext(pingCtx); err != nil {
 		db.Close()
 		return nil, err
 	}

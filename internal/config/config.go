@@ -66,6 +66,7 @@ type QueryConfig struct {
 
 // TimeoutConfig holds operational timeout settings.
 type TimeoutConfig struct {
+	Startup             time.Duration // Timeout for initial database connection check
 	SchemaLoad          time.Duration
 	LLMGeneration       time.Duration
 	ShutdownGracePeriod time.Duration
@@ -92,6 +93,7 @@ const (
 	DefaultDBMaxIdleConns       = 5
 	DefaultDBConnMaxLifetime    = 5 * time.Minute
 	DefaultDBConnMaxIdleTime    = 1 * time.Minute
+	DefaultStartupTimeout       = 10 * time.Second
 	DefaultSchemaLoadTimeout    = 30 * time.Second
 	DefaultLLMTimeout           = 60 * time.Second
 	DefaultShutdownGracePeriod  = 10 * time.Second
@@ -123,6 +125,7 @@ func Load() (*Config, error) {
 			DefaultExampleQuery: env("QUERY_EXAMPLE", DefaultExampleQuery),
 		},
 		Timeouts: TimeoutConfig{
+			Startup:             envDuration("STARTUP_TIMEOUT", DefaultStartupTimeout),
 			SchemaLoad:          envDuration("SCHEMA_LOAD_TIMEOUT", DefaultSchemaLoadTimeout),
 			LLMGeneration:       envDuration("LLM_TIMEOUT", DefaultLLMTimeout),
 			ShutdownGracePeriod: envDuration("SHUTDOWN_GRACE_PERIOD", DefaultShutdownGracePeriod),
@@ -196,6 +199,9 @@ func (c *Config) Validate() error {
 	}
 
 	// Timeout validation
+	if c.Timeouts.Startup <= 0 {
+		errs = append(errs, errors.New("startup timeout must be positive"))
+	}
 	if c.Timeouts.SchemaLoad <= 0 {
 		errs = append(errs, errors.New("schema load timeout must be positive"))
 	}
