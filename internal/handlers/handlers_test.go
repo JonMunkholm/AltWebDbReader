@@ -609,6 +609,16 @@ func TestExportCSV_InvalidJSON(t *testing.T) {
 	if rr.Code != http.StatusBadRequest {
 		t.Errorf("expected status %d, got %d", http.StatusBadRequest, rr.Code)
 	}
+
+	// Verify JSON error format (consistent with other endpoints)
+	assertJSONContentType(t, rr)
+	resp := parseResponse(t, rr.Body.Bytes())
+	if resp.Success {
+		t.Error("expected success=false")
+	}
+	if resp.Error == nil || resp.Error.Code != response.CodeInvalidJSON {
+		t.Errorf("expected error code %s, got %+v", response.CodeInvalidJSON, resp.Error)
+	}
 }
 
 func TestExportCSV_InvalidQuery(t *testing.T) {
@@ -623,6 +633,16 @@ func TestExportCSV_InvalidQuery(t *testing.T) {
 
 	if rr.Code != http.StatusBadRequest {
 		t.Errorf("expected status %d, got %d", http.StatusBadRequest, rr.Code)
+	}
+
+	// Verify JSON error format (consistent with other endpoints)
+	assertJSONContentType(t, rr)
+	resp := parseResponse(t, rr.Body.Bytes())
+	if resp.Success {
+		t.Error("expected success=false")
+	}
+	if resp.Error == nil || resp.Error.Code != response.CodeValidationError {
+		t.Errorf("expected error code %s, got %+v", response.CodeValidationError, resp.Error)
 	}
 }
 
@@ -644,6 +664,16 @@ func TestExportCSV_DatabaseError(t *testing.T) {
 	// Connection errors return 503 Service Unavailable (transient, clients should retry)
 	if rr.Code != http.StatusServiceUnavailable {
 		t.Errorf("expected status %d, got %d", http.StatusServiceUnavailable, rr.Code)
+	}
+
+	// Verify JSON error format (consistent with other endpoints)
+	assertJSONContentType(t, rr)
+	resp := parseResponse(t, rr.Body.Bytes())
+	if resp.Success {
+		t.Error("expected success=false")
+	}
+	if resp.Error == nil || resp.Error.Code != "DB_UNAVAILABLE" {
+		t.Errorf("expected error code DB_UNAVAILABLE, got %+v", resp.Error)
 	}
 }
 

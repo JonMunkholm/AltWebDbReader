@@ -46,6 +46,7 @@ var (
 	ErrCursorMismatch    = fmt.Errorf("cursor does not match query ORDER BY")
 	ErrNoOrderBy         = fmt.Errorf("cursor pagination requires ORDER BY clause")
 	ErrInvalidColumnName = fmt.Errorf("invalid column name in cursor")
+	ErrAllNullValues     = fmt.Errorf("cursor contains only NULL values, cannot paginate")
 )
 
 // Encode serializes a cursor to a URL-safe base64 string.
@@ -107,9 +108,9 @@ func Decode(s string) (*Cursor, error) {
 }
 
 // validColumnNameRegex matches valid SQL identifiers.
-// Allows: letters, digits, underscores, and optionally table.column format.
+// Allows: letters, digits, underscores, and dot-qualified names (table.col, schema.table.col).
 // This is a security measure to prevent SQL injection via cursor tampering.
-var validColumnNameRegex = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)?$`)
+var validColumnNameRegex = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)*$`)
 
 // isValidColumnName checks if a column name is a valid SQL identifier.
 func isValidColumnName(name string) bool {
@@ -117,6 +118,33 @@ func isValidColumnName(name string) bool {
 		return false
 	}
 	return validColumnNameRegex.MatchString(name)
+}
+
+// normalizeValue converts json.Number values to appropriate Go types.
+// After JSON decoding with UseNumber(), numeric values are stored as json.Number
+// (a string type). SQL drivers may bind these as TEXT instead of the appropriate
+// numeric type, causing type mismatches or preventing index usage.
+//
+// This function converts:
+//   - json.Number to int64 if it represents an integer
+//   - json.Number to float64 if it represents a floating-point number
+//   - json.Number to string as a fallback (should be rare)
+//   - All other types pass through unchanged
+func normalizeValue(v any) any {
+	jn, ok := v.(json.Number)
+	if !ok {
+		return v
+	}
+	// Try integer first (most common for cursor values like IDs)
+	if i, err := jn.Int64(); err == nil {
+		return i
+	}
+	// Then float
+	if f, err := jn.Float64(); err == nil {
+		return f
+	}
+	// Fallback to string (shouldn't happen for valid numbers)
+	return jn.String()
 }
 
 // filterNonNull removes columns with NULL values from cursor data.
@@ -158,9 +186,9 @@ func filterNonNull(columns []string, values []any, ascending []bool) ([]string, 
 //
 // Returns the WHERE clause (without the "WHERE" keyword) and parameter values.
 // Returns empty string and nil slice if cursor is nil or all values are NULL.
-func BuildWhereClause(c *Cursor) (string, []any) {
+func BuildWhereClause(c *Cursor) (string, []any, error) {
 	if c == nil || len(c.Values) == 0 {
-		return "", nil
+		return "", nil, ErrAllNullValues
 	}
 
 	// Filter out NULL values - they break SQL comparisons
@@ -174,8 +202,7 @@ func BuildWhereClause(c *Cursor) (string, []any) {
 
 	if len(columns) == 0 {
 		// All values were NULL - cannot paginate
-		slog.Warn("cursor pagination failed: all column values are NULL")
-		return "", nil
+		return "", nil, ErrAllNullValues
 	}
 
 	// Single column case - simple and common
@@ -185,7 +212,7 @@ func BuildWhereClause(c *Cursor) (string, []any) {
 			op = "<"
 		}
 		clause := fmt.Sprintf("%s %s $1", columns[0], op)
-		return clause, []any{values[0]}
+		return clause, []any{normalizeValue(values[0])}, nil
 	}
 
 	// Multi-column case: build OR-based expansion
@@ -201,7 +228,7 @@ func BuildWhereClause(c *Cursor) (string, []any) {
 		// Equality conditions for all preceding columns
 		for j := 0; j < i; j++ {
 			conditions = append(conditions, fmt.Sprintf("%s = $%d", columns[j], paramIdx))
-			args = append(args, values[j])
+			args = append(args, normalizeValue(values[j]))
 			paramIdx++
 		}
 
@@ -211,13 +238,13 @@ func BuildWhereClause(c *Cursor) (string, []any) {
 			op = "<"
 		}
 		conditions = append(conditions, fmt.Sprintf("%s %s $%d", columns[i], op, paramIdx))
-		args = append(args, values[i])
+		args = append(args, normalizeValue(values[i]))
 		paramIdx++
 
 		parts = append(parts, "("+strings.Join(conditions, " AND ")+")")
 	}
 
-	return strings.Join(parts, " OR "), args
+	return strings.Join(parts, " OR "), args, nil
 }
 
 // columnPartRegex matches individual column specifications in ORDER BY.
@@ -885,14 +912,14 @@ func CreateFromRow(lastRow map[string]any, orderBy *OrderByInfo) *Cursor {
 //
 // Returns the modified query and the values to append to query parameters.
 // Returns the original query unchanged if cursor is nil.
-func InjectWhereClause(query string, c *Cursor) (string, []any) {
+func InjectWhereClause(query string, c *Cursor) (string, []any, error) {
 	if c == nil || len(c.Values) == 0 {
-		return query, nil
+		return query, nil, nil
 	}
 
-	whereClause, values := BuildWhereClause(c)
-	if whereClause == "" {
-		return query, nil
+	whereClause, values, err := BuildWhereClause(c)
+	if err != nil || whereClause == "" {
+		return query, nil, err
 	}
 
 	// Find the highest existing placeholder number
@@ -906,9 +933,9 @@ func InjectWhereClause(query string, c *Cursor) (string, []any) {
 	if orderByIdx == -1 {
 		// No ORDER BY - append to end (unusual but handle gracefully)
 		if hasWhereClause(query) {
-			return query + " AND (" + whereClause + ")", values
+			return query + " AND (" + whereClause + ")", values, nil
 		}
-		return query + " WHERE " + whereClause, values
+		return query + " WHERE " + whereClause, values, nil
 	}
 
 	// Insert WHERE clause before ORDER BY
@@ -916,9 +943,9 @@ func InjectWhereClause(query string, c *Cursor) (string, []any) {
 	afterOrderBy := query[orderByIdx:]
 
 	if hasWhereClause(beforeOrderBy) {
-		return beforeOrderBy + " AND (" + whereClause + ") " + afterOrderBy, values
+		return beforeOrderBy + " AND (" + whereClause + ") " + afterOrderBy, values, nil
 	}
-	return beforeOrderBy + " WHERE " + whereClause + " " + afterOrderBy, values
+	return beforeOrderBy + " WHERE " + whereClause + " " + afterOrderBy, values, nil
 }
 
 // findMaxPlaceholder returns the highest $N placeholder number in the query,

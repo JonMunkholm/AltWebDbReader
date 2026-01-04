@@ -63,8 +63,19 @@ func (h *Handler) Query(w http.ResponseWriter, r *http.Request) {
 	// Inject WHERE clause for cursor pagination
 	execQuery := validatedQuery
 	var cursorArgs []any
+	var cursorDisabled bool
+	var cursorDisabledReason string
 	if cursorData != nil {
-		execQuery, cursorArgs = cursor.InjectWhereClause(validatedQuery, cursorData)
+		var cursorErr error
+		execQuery, cursorArgs, cursorErr = cursor.InjectWhereClause(validatedQuery, cursorData)
+		if cursorErr == cursor.ErrAllNullValues {
+			// All cursor values are NULL - cannot paginate further
+			// Continue with original query but disable pagination
+			cursorDisabled = true
+			cursorDisabledReason = "cursor contains only NULL values; pagination not possible for this result set"
+			cursorData = nil // Don't use cursor for this request
+			slog.Warn("cursor pagination disabled: all column values are NULL")
+		}
 	}
 
 	limit := h.cfg.ClampLimit(req.Limit)
@@ -96,8 +107,6 @@ func (h *Handler) Query(w http.ResponseWriter, r *http.Request) {
 
 	hasMore := false
 	var lastRow map[string]any
-	var cursorDisabled bool
-	var cursorDisabledReason string
 
 	for result.Next() {
 		if len(data.Rows) >= limit {

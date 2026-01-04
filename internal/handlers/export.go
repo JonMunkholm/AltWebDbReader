@@ -12,6 +12,7 @@ import (
 	"github.com/JonMunkholm/WebDbReader/internal/export"
 	"github.com/JonMunkholm/WebDbReader/internal/metrics"
 	"github.com/JonMunkholm/WebDbReader/internal/query"
+	"github.com/JonMunkholm/WebDbReader/internal/response"
 )
 
 // ExportCSV exports query results as a CSV file download.
@@ -20,14 +21,14 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 	var req ExportRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		metrics.ExportsTotal.WithLabelValues(metrics.StatusError).Inc()
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+		response.Write(w, http.StatusBadRequest, response.Err(response.CodeInvalidJSON, "invalid JSON body"))
 		return
 	}
 
 	validatedQuery, err := query.Validate(req.Query)
 	if err != nil {
 		metrics.ExportsTotal.WithLabelValues(metrics.StatusError).Inc()
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		response.Write(w, http.StatusBadRequest, response.Err(response.CodeValidationError, err.Error()))
 		return
 	}
 
@@ -44,7 +45,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		metrics.ExportsTotal.WithLabelValues(metrics.StatusError).Inc()
 		userErr := errors.SanitizeDBError(err)
-		http.Error(w, userErr.Message, userErr.StatusCode)
+		response.Write(w, userErr.StatusCode, response.Err(userErr.Code, userErr.Message))
 		return
 	}
 	defer result.Close()

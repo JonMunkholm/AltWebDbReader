@@ -252,7 +252,7 @@ func TestDecode_InvalidColumnName(t *testing.T) {
 // =============================================================================
 
 func TestBuildWhereClause_NilCursor(t *testing.T) {
-	clause, args := BuildWhereClause(nil)
+	clause, args, _ := BuildWhereClause(nil)
 	if clause != "" {
 		t.Errorf("BuildWhereClause(nil) clause = %q, want empty", clause)
 	}
@@ -268,7 +268,7 @@ func TestBuildWhereClause_SingleColumnASC(t *testing.T) {
 		Ascending: []bool{true},
 	}
 
-	clause, args := BuildWhereClause(c)
+	clause, args, _ := BuildWhereClause(c)
 
 	expectedClause := "id > $1"
 	if clause != expectedClause {
@@ -286,7 +286,7 @@ func TestBuildWhereClause_SingleColumnDESC(t *testing.T) {
 		Ascending: []bool{false},
 	}
 
-	clause, args := BuildWhereClause(c)
+	clause, args, _ := BuildWhereClause(c)
 
 	expectedClause := "name < $1"
 	if clause != expectedClause {
@@ -304,7 +304,7 @@ func TestBuildWhereClause_TwoColumnsASC(t *testing.T) {
 		Ascending: []bool{true, true},
 	}
 
-	clause, args := BuildWhereClause(c)
+	clause, args, _ := BuildWhereClause(c)
 
 	// (id > $1) OR (id = $2 AND name > $3)
 	expectedClause := "(id > $1) OR (id = $2 AND name > $3)"
@@ -326,7 +326,7 @@ func TestBuildWhereClause_MixedDirections(t *testing.T) {
 		Ascending: []bool{false, true}, // DESC, ASC
 	}
 
-	clause, args := BuildWhereClause(c)
+	clause, args, _ := BuildWhereClause(c)
 
 	// (created_at < $1) OR (created_at = $2 AND id > $3)
 	expectedClause := "(created_at < $1) OR (created_at = $2 AND id > $3)"
@@ -345,7 +345,7 @@ func TestBuildWhereClause_ThreeColumns(t *testing.T) {
 		Ascending: []bool{true, true, true},
 	}
 
-	clause, args := BuildWhereClause(c)
+	clause, args, _ := BuildWhereClause(c)
 
 	// (a > $1) OR (a = $2 AND b > $3) OR (a = $4 AND b = $5 AND c > $6)
 	expectedClause := "(a > $1) OR (a = $2 AND b > $3) OR (a = $4 AND b = $5 AND c > $6)"
@@ -493,7 +493,7 @@ func TestParseOrderBy_NoOrderBy(t *testing.T) {
 
 func TestInjectWhereClause_NilCursor(t *testing.T) {
 	query := "SELECT * FROM users ORDER BY id"
-	result, args := InjectWhereClause(query, nil)
+	result, args, _ := InjectWhereClause(query, nil)
 
 	if result != query {
 		t.Errorf("result = %q, want %q", result, query)
@@ -511,7 +511,7 @@ func TestInjectWhereClause_NoExistingWhere(t *testing.T) {
 	}
 	query := "SELECT * FROM users ORDER BY id"
 
-	result, args := InjectWhereClause(query, c)
+	result, args, _ := InjectWhereClause(query, c)
 
 	expected := "SELECT * FROM users WHERE id > $1 ORDER BY id"
 	if result != expected {
@@ -530,7 +530,7 @@ func TestInjectWhereClause_WithExistingWhere(t *testing.T) {
 	}
 	query := "SELECT * FROM users WHERE active = true ORDER BY id"
 
-	result, args := InjectWhereClause(query, c)
+	result, args, _ := InjectWhereClause(query, c)
 
 	expected := "SELECT * FROM users WHERE active = true AND (id > $1) ORDER BY id"
 	if result != expected {
@@ -549,7 +549,7 @@ func TestInjectWhereClause_WithExistingPlaceholders(t *testing.T) {
 	}
 	query := "SELECT * FROM users WHERE status = $1 AND role = $2 ORDER BY id"
 
-	result, args := InjectWhereClause(query, c)
+	result, args, _ := InjectWhereClause(query, c)
 
 	// Placeholders should be renumbered to $3
 	expected := "SELECT * FROM users WHERE status = $1 AND role = $2 AND (id > $3) ORDER BY id"
@@ -569,7 +569,7 @@ func TestInjectWhereClause_MultiColumn(t *testing.T) {
 	}
 	query := "SELECT * FROM users ORDER BY created_at DESC, id ASC"
 
-	result, args := InjectWhereClause(query, c)
+	result, args, _ := InjectWhereClause(query, c)
 
 	expected := "SELECT * FROM users WHERE (created_at < $1) OR (created_at = $2 AND id > $3) ORDER BY created_at DESC, id ASC"
 	if result != expected {
@@ -577,6 +577,31 @@ func TestInjectWhereClause_MultiColumn(t *testing.T) {
 	}
 	if len(args) != 3 {
 		t.Errorf("args length = %d, want 3", len(args))
+	}
+}
+
+func TestInjectWhereClause_AllNullValues(t *testing.T) {
+	// When all cursor values are NULL, InjectWhereClause should return ErrAllNullValues
+	c := &Cursor{
+		Values:    []any{nil, nil},
+		Columns:   []string{"deleted_at", "updated_at"},
+		Ascending: []bool{true, false},
+	}
+	query := "SELECT * FROM users ORDER BY deleted_at, updated_at DESC"
+
+	result, args, err := InjectWhereClause(query, c)
+
+	// Should return ErrAllNullValues
+	if err != ErrAllNullValues {
+		t.Errorf("err = %v, want ErrAllNullValues", err)
+	}
+	// Query should be unchanged
+	if result != query {
+		t.Errorf("result = %q, want unchanged query %q", result, query)
+	}
+	// No args should be returned
+	if len(args) != 0 {
+		t.Errorf("args = %v, want empty", args)
 	}
 }
 
@@ -828,12 +853,15 @@ func TestIsValidColumnName(t *testing.T) {
 		"CamelCase",
 		"col123",
 		"_private",
-		"users.id",
-		"public.users.id", // Not matched by regex but close
+		"users.id",               // table.column
+		"public.users.id",        // schema.table.column
+		"catalog.schema.tbl.col", // multi-level qualification
+		"t.created_at",
+		"u.name",
 	}
 
 	for _, name := range valid {
-		if !isValidColumnName(name) && !strings.Contains(name, ".") || (strings.Count(name, ".") <= 1 && !isValidColumnName(name)) {
+		if !isValidColumnName(name) {
 			t.Errorf("isValidColumnName(%q) = false, want true", name)
 		}
 	}
@@ -867,9 +895,12 @@ func TestBuildWhereClause_SingleNullValue(t *testing.T) {
 		Ascending: []bool{true},
 	}
 
-	clause, args := BuildWhereClause(c)
+	clause, args, err := BuildWhereClause(c)
 
-	// Should return empty - cannot compare with NULL
+	// Should return ErrAllNullValues when all values are NULL
+	if err != ErrAllNullValues {
+		t.Errorf("err = %v, want ErrAllNullValues", err)
+	}
 	if clause != "" {
 		t.Errorf("clause = %q, want empty for NULL-only cursor", clause)
 	}
@@ -887,7 +918,7 @@ func TestBuildWhereClause_NullInMultiColumn(t *testing.T) {
 		Ascending: []bool{true, true},
 	}
 
-	clause, args := BuildWhereClause(c)
+	clause, args, _ := BuildWhereClause(c)
 
 	// Should only use the non-NULL column (id)
 	expectedClause := "id > $1"
@@ -907,8 +938,12 @@ func TestBuildWhereClause_AllNullValues(t *testing.T) {
 		Ascending: []bool{true, false},
 	}
 
-	clause, args := BuildWhereClause(c)
+	clause, args, err := BuildWhereClause(c)
 
+	// Should return ErrAllNullValues when all values are NULL
+	if err != ErrAllNullValues {
+		t.Errorf("err = %v, want ErrAllNullValues", err)
+	}
 	if clause != "" {
 		t.Errorf("clause = %q, want empty for all-NULL cursor", clause)
 	}
@@ -925,7 +960,7 @@ func TestBuildWhereClause_NullInMiddle(t *testing.T) {
 		Ascending: []bool{false, true, true},
 	}
 
-	clause, args := BuildWhereClause(c)
+	clause, args, _ := BuildWhereClause(c)
 
 	// Should use created_at and id, but not deleted_at
 	expectedClause := "(created_at < $1) OR (created_at = $2 AND id > $3)"
@@ -2191,7 +2226,7 @@ func TestInjectWhereClause_PlaceholdersInStrings(t *testing.T) {
 
 	// Query has $1 in a string literal - should NOT count as existing placeholder
 	query := "SELECT '$1 price' FROM users WHERE active = $1 ORDER BY id"
-	result, args := InjectWhereClause(query, c)
+	result, args, _ := InjectWhereClause(query, c)
 
 	// The cursor's WHERE clause should be renumbered after $1 (the real one)
 	expected := "SELECT '$1 price' FROM users WHERE active = $1 AND (id > $2) ORDER BY id"
@@ -2212,7 +2247,7 @@ func TestInjectWhereClause_PlaceholdersInComments(t *testing.T) {
 
 	// Query has $99 in a comment - should NOT count as existing placeholder
 	query := "SELECT * FROM users -- $99 comment\nWHERE active = $1 ORDER BY id"
-	result, args := InjectWhereClause(query, c)
+	result, args, _ := InjectWhereClause(query, c)
 
 	// The cursor's WHERE clause should be renumbered after $1 (ignoring $99 in comment)
 	expected := "SELECT * FROM users -- $99 comment\nWHERE active = $1 AND (id > $2) ORDER BY id"
@@ -2233,7 +2268,7 @@ func TestInjectWhereClause_PlaceholdersInDollarQuotes(t *testing.T) {
 
 	// Query has $99 in a dollar quote - should NOT count as existing placeholder
 	query := "SELECT $$contains $99$$ FROM users WHERE active = $1 ORDER BY id"
-	result, args := InjectWhereClause(query, c)
+	result, args, _ := InjectWhereClause(query, c)
 
 	// The cursor's WHERE clause should be renumbered after $1 (ignoring $99 in dollar quote)
 	expected := "SELECT $$contains $99$$ FROM users WHERE active = $1 AND (id > $2) ORDER BY id"
@@ -2242,5 +2277,191 @@ func TestInjectWhereClause_PlaceholdersInDollarQuotes(t *testing.T) {
 	}
 	if len(args) != 1 || args[0] != 100 {
 		t.Errorf("args = %v, want [100]", args)
+	}
+}
+
+// =============================================================================
+// json.Number Normalization Tests
+// =============================================================================
+
+func TestNormalizeValue(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    any
+		expected any
+	}{
+		{
+			name:     "json.Number integer",
+			input:    json.Number("12345"),
+			expected: int64(12345),
+		},
+		{
+			name:     "json.Number large integer",
+			input:    json.Number("9223372036854775807"), // max int64
+			expected: int64(9223372036854775807),
+		},
+		{
+			name:     "json.Number negative integer",
+			input:    json.Number("-42"),
+			expected: int64(-42),
+		},
+		{
+			name:     "json.Number float",
+			input:    json.Number("3.14159"),
+			expected: float64(3.14159),
+		},
+		{
+			name:     "json.Number negative float",
+			input:    json.Number("-2.5"),
+			expected: float64(-2.5),
+		},
+		{
+			name:     "json.Number scientific notation",
+			input:    json.Number("1.5e10"),
+			expected: float64(1.5e10),
+		},
+		{
+			name:     "regular int passes through",
+			input:    42,
+			expected: 42,
+		},
+		{
+			name:     "regular int64 passes through",
+			input:    int64(12345),
+			expected: int64(12345),
+		},
+		{
+			name:     "regular float64 passes through",
+			input:    float64(3.14),
+			expected: float64(3.14),
+		},
+		{
+			name:     "string passes through",
+			input:    "hello",
+			expected: "hello",
+		},
+		{
+			name:     "nil passes through",
+			input:    nil,
+			expected: nil,
+		},
+		{
+			name:     "bool passes through",
+			input:    true,
+			expected: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := normalizeValue(tt.input)
+			if result != tt.expected {
+				t.Errorf("normalizeValue(%v) = %v (%T), want %v (%T)",
+					tt.input, result, result, tt.expected, tt.expected)
+			}
+		})
+	}
+}
+
+func TestBuildWhereClause_NormalizesJsonNumber(t *testing.T) {
+	// When a cursor is decoded, numeric values are json.Number.
+	// BuildWhereClause should normalize these to int64/float64 for SQL drivers.
+	c := &Cursor{
+		Values:    []any{json.Number("12345")},
+		Columns:   []string{"id"},
+		Ascending: []bool{true},
+	}
+
+	clause, args, err := BuildWhereClause(c)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	expectedClause := "id > $1"
+	if clause != expectedClause {
+		t.Errorf("clause = %q, want %q", clause, expectedClause)
+	}
+	if len(args) != 1 {
+		t.Fatalf("args length = %d, want 1", len(args))
+	}
+
+	// The arg should be int64, not json.Number
+	if _, ok := args[0].(json.Number); ok {
+		t.Error("args[0] is json.Number, should be normalized to int64")
+	}
+	if v, ok := args[0].(int64); !ok || v != 12345 {
+		t.Errorf("args[0] = %v (%T), want int64(12345)", args[0], args[0])
+	}
+}
+
+func TestBuildWhereClause_NormalizesJsonNumberMultiColumn(t *testing.T) {
+	// Multi-column cursor with json.Number values
+	c := &Cursor{
+		Values:    []any{json.Number("100"), json.Number("3.14")},
+		Columns:   []string{"id", "score"},
+		Ascending: []bool{true, false},
+	}
+
+	clause, args, err := BuildWhereClause(c)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// (id > $1) OR (id = $2 AND score < $3)
+	expectedClause := "(id > $1) OR (id = $2 AND score < $3)"
+	if clause != expectedClause {
+		t.Errorf("clause = %q, want %q", clause, expectedClause)
+	}
+	if len(args) != 3 {
+		t.Fatalf("args length = %d, want 3", len(args))
+	}
+
+	// All args should be normalized
+	if v, ok := args[0].(int64); !ok || v != 100 {
+		t.Errorf("args[0] = %v (%T), want int64(100)", args[0], args[0])
+	}
+	if v, ok := args[1].(int64); !ok || v != 100 {
+		t.Errorf("args[1] = %v (%T), want int64(100)", args[1], args[1])
+	}
+	if v, ok := args[2].(float64); !ok || v != 3.14 {
+		t.Errorf("args[2] = %v (%T), want float64(3.14)", args[2], args[2])
+	}
+}
+
+func TestBuildWhereClause_EndToEnd_DecodedCursor(t *testing.T) {
+	// Full end-to-end test: encode a cursor with int64, decode it,
+	// and verify BuildWhereClause returns properly typed args.
+	original := &Cursor{
+		Values:    []any{int64(9007199254740993)}, // Just above float64 safe integer
+		Columns:   []string{"id"},
+		Ascending: []bool{true},
+	}
+
+	encoded := Encode(original)
+	decoded, err := Decode(encoded)
+	if err != nil {
+		t.Fatalf("Decode error: %v", err)
+	}
+
+	// After decoding, the value is json.Number
+	if _, ok := decoded.Values[0].(json.Number); !ok {
+		t.Fatalf("decoded value type = %T, expected json.Number", decoded.Values[0])
+	}
+
+	// BuildWhereClause should normalize it back to int64
+	_, args, err := BuildWhereClause(decoded)
+	if err != nil {
+		t.Fatalf("BuildWhereClause error: %v", err)
+	}
+	if len(args) != 1 {
+		t.Fatalf("args length = %d, want 1", len(args))
+	}
+
+	v, ok := args[0].(int64)
+	if !ok {
+		t.Fatalf("args[0] type = %T, want int64", args[0])
+	}
+	if v != 9007199254740993 {
+		t.Errorf("args[0] = %d, want 9007199254740993 (precision lost!)", v)
 	}
 }
