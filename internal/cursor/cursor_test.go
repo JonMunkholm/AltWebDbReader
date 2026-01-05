@@ -1636,6 +1636,50 @@ func TestCountKeyword(t *testing.T) {
 			keyword:  "select",
 			expected: 0,
 		},
+		// Comment handling tests
+		{
+			name:     "SELECT in line comment - should not count",
+			query:    "SELECT * FROM users -- SELECT in comment",
+			keyword:  "select",
+			expected: 1,
+		},
+		{
+			name:     "SELECT in block comment - should not count",
+			query:    "SELECT * FROM users /* SELECT in comment */",
+			keyword:  "select",
+			expected: 1,
+		},
+		{
+			name:     "SELECT after line comment on next line",
+			query:    "-- comment\nSELECT * FROM users",
+			keyword:  "select",
+			expected: 1,
+		},
+		{
+			name:     "multiple SELECTs in comments - should not count",
+			query:    "SELECT * FROM t /* SELECT */ -- SELECT\nWHERE 1=1",
+			keyword:  "select",
+			expected: 1,
+		},
+		// Dollar quote handling tests
+		{
+			name:     "SELECT in dollar-quoted string - should not count",
+			query:    "SELECT $$SELECT * FROM other$$ AS query FROM users",
+			keyword:  "select",
+			expected: 1,
+		},
+		{
+			name:     "SELECT in tagged dollar quote - should not count",
+			query:    "SELECT $tag$SELECT * FROM other$tag$ AS query FROM users",
+			keyword:  "select",
+			expected: 1,
+		},
+		{
+			name:     "real SELECT after dollar quote",
+			query:    "SELECT $$text$$ FROM (SELECT * FROM t) sub",
+			keyword:  "select",
+			expected: 2,
+		},
 	}
 
 	for _, tt := range tests {

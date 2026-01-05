@@ -383,28 +383,95 @@ func countKeyword(query string, keyword string) int {
 	keywordLen := len(keyword)
 	count := 0
 
-	inString := ' ' // Quote character if in string, space otherwise
+	// Track lexical context - must handle all SQL string/comment types
+	inSingleQuote := false
+	inDoubleQuote := false
+	inLineComment := false
+	inBlockComment := false
+	inDollarQuote := false
+	dollarTag := ""
 
-	for i := 0; i < len(lowerQuery); i++ {
-		ch := lowerQuery[i]
+	for i := 0; i < len(query); i++ {
+		ch := query[i]
 
-		// Handle string literals
-		if inString != ' ' {
-			if ch == byte(inString) {
-				// Check for escaped quote (doubled quote in SQL)
-				if i+1 < len(lowerQuery) && lowerQuery[i+1] == byte(inString) {
-					i++ // Skip the escaped quote
-					continue
-				}
-				inString = ' ' // End of string
+		// Handle line comment state
+		if inLineComment {
+			if ch == '\n' {
+				inLineComment = false
 			}
 			continue
 		}
 
-		// Check for start of string literal
-		if ch == '\'' || ch == '"' {
-			inString = rune(ch)
+		// Handle block comment state
+		if inBlockComment {
+			if ch == '*' && i+1 < len(query) && query[i+1] == '/' {
+				inBlockComment = false
+				i++ // Skip the closing /
+			}
 			continue
+		}
+
+		// Handle single-quoted string state
+		if inSingleQuote {
+			if ch == '\'' {
+				if i+1 < len(query) && query[i+1] == '\'' {
+					i++ // Skip escaped quote
+				} else {
+					inSingleQuote = false
+				}
+			}
+			continue
+		}
+
+		// Handle double-quoted identifier state
+		if inDoubleQuote {
+			if ch == '"' {
+				if i+1 < len(query) && query[i+1] == '"' {
+					i++ // Skip escaped quote
+				} else {
+					inDoubleQuote = false
+				}
+			}
+			continue
+		}
+
+		// Handle dollar-quoted string state
+		if inDollarQuote {
+			if ch == '$' && matchesDollarTag(query, i, dollarTag) {
+				inDollarQuote = false
+				i += len(dollarTag) + 1 // Skip past $tag$
+			}
+			continue
+		}
+
+		// State transitions from normal parsing mode
+		switch ch {
+		case '\'':
+			inSingleQuote = true
+			continue
+		case '"':
+			inDoubleQuote = true
+			continue
+		case '-':
+			if i+1 < len(query) && query[i+1] == '-' {
+				inLineComment = true
+				i++ // Skip second -
+				continue
+			}
+		case '/':
+			if i+1 < len(query) && query[i+1] == '*' {
+				inBlockComment = true
+				i++ // Skip *
+				continue
+			}
+		case '$':
+			tag, end := extractDollarTag(query, i)
+			if end > i {
+				inDollarQuote = true
+				dollarTag = tag
+				i = end // After loop increment, we'll be past the opening $tag$
+				continue
+			}
 		}
 
 		// Match keyword with word boundary checks
