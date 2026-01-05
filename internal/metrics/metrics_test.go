@@ -9,57 +9,62 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
-// TestNormalizePath tests the path normalization function.
-func TestNormalizePath(t *testing.T) {
+// TestNormalizePathWithMetrics tests the path normalization function.
+func TestNormalizePathWithMetrics(t *testing.T) {
 	tests := []struct {
-		name     string
-		input    string
-		expected string
+		name        string
+		input       string
+		metricsPath string
+		expected    string
 	}{
 		// Root path
-		{"empty path", "", "/"},
-		{"root path", "/", "/"},
+		{"empty path", "", "/metrics", "/"},
+		{"root path", "/", "/metrics", "/"},
 
 		// Health endpoints
-		{"health", "/health", "/health"},
-		{"healthz", "/healthz", "/healthz"},
-		{"ready", "/ready", "/ready"},
-		{"readyz", "/readyz", "/readyz"},
+		{"health", "/health", "/metrics", "/health"},
+		{"healthz", "/healthz", "/metrics", "/healthz"},
+		{"ready", "/ready", "/metrics", "/ready"},
+		{"readyz", "/readyz", "/metrics", "/readyz"},
 
-		// Metrics endpoint
-		{"metrics", "/metrics", "/metrics"},
+		// Metrics endpoint with default path
+		{"metrics default path", "/metrics", "/metrics", "/metrics"},
+
+		// Metrics endpoint with custom path
+		{"metrics custom path", "/custom/prometheus", "/custom/prometheus", "/custom/prometheus"},
+		{"default path becomes other when custom", "/metrics", "/custom/prometheus", "/other"},
 
 		// API v1 endpoints
-		{"query", "/api/v1/query", "/api/v1/query"},
-		{"export", "/api/v1/export", "/api/v1/export"},
-		{"schema", "/api/v1/schema", "/api/v1/schema"},
-		{"schema/refresh", "/api/v1/schema/refresh", "/api/v1/schema/refresh"},
-		{"generate-sql", "/api/v1/generate-sql", "/api/v1/generate-sql"},
+		{"query", "/api/v1/query", "/metrics", "/api/v1/query"},
+		{"export", "/api/v1/export", "/metrics", "/api/v1/export"},
+		{"schema", "/api/v1/schema", "/metrics", "/api/v1/schema"},
+		{"schema/refresh", "/api/v1/schema/refresh", "/metrics", "/api/v1/schema/refresh"},
+		{"generate-sql", "/api/v1/generate-sql", "/metrics", "/api/v1/generate-sql"},
 
 		// Legacy routes
-		{"legacy query", "/query", "/query"},
-		{"legacy export", "/export", "/export"},
-		{"legacy schema", "/schema", "/schema"},
-		{"legacy schema/refresh", "/schema/refresh", "/schema/refresh"},
-		{"legacy generate-sql", "/generate-sql", "/generate-sql"},
+		{"legacy query", "/query", "/metrics", "/query"},
+		{"legacy export", "/export", "/metrics", "/export"},
+		{"legacy schema", "/schema", "/metrics", "/schema"},
+		{"legacy schema/refresh", "/schema/refresh", "/metrics", "/schema/refresh"},
+		{"legacy generate-sql", "/generate-sql", "/metrics", "/generate-sql"},
 
 		// Path normalization
-		{"no leading slash", "api/v1/query", "/api/v1/query"},
-		{"trailing slash", "/api/v1/query/", "/api/v1/query"},
-		{"both issues", "api/v1/query/", "/api/v1/query"},
+		{"no leading slash", "api/v1/query", "/metrics", "/api/v1/query"},
+		{"trailing slash", "/api/v1/query/", "/metrics", "/api/v1/query"},
+		{"both issues", "api/v1/query/", "/metrics", "/api/v1/query"},
 
 		// Unknown paths should return /other to prevent cardinality explosion
-		{"unknown path", "/unknown/path", "/other"},
-		{"random UUID", "/users/550e8400-e29b-41d4-a716-446655440000", "/other"},
-		{"numeric ID", "/items/12345", "/other"},
-		{"deep path", "/a/b/c/d/e", "/other"},
+		{"unknown path", "/unknown/path", "/metrics", "/other"},
+		{"random UUID", "/users/550e8400-e29b-41d4-a716-446655440000", "/metrics", "/other"},
+		{"numeric ID", "/items/12345", "/metrics", "/other"},
+		{"deep path", "/a/b/c/d/e", "/metrics", "/other"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := normalizePath(tt.input)
+			result := normalizePathWithMetrics(tt.input, tt.metricsPath)
 			if result != tt.expected {
-				t.Errorf("normalizePath(%q) = %q, want %q", tt.input, result, tt.expected)
+				t.Errorf("normalizePathWithMetrics(%q, %q) = %q, want %q", tt.input, tt.metricsPath, result, tt.expected)
 			}
 		})
 	}
@@ -131,8 +136,9 @@ func TestHTTPMetrics(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		})
 
-		// Wrap with metrics middleware
-		wrapped := HTTPMetrics(handler)
+		// Wrap with metrics middleware (pass metricsPath to HTTPMetrics, then wrap handler)
+		middleware := HTTPMetrics("/metrics")
+		wrapped := middleware(handler)
 
 		// Make a request
 		req := httptest.NewRequest("GET", "/health", nil)
@@ -158,7 +164,8 @@ func TestHTTPMetrics(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 		})
 
-		wrapped := HTTPMetrics(handler)
+		middleware := HTTPMetrics("/metrics")
+		wrapped := middleware(handler)
 
 		req := httptest.NewRequest("POST", "/api/v1/query", nil)
 		rec := httptest.NewRecorder()
@@ -180,7 +187,8 @@ func TestHTTPMetrics(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		})
 
-		wrapped := HTTPMetrics(handler)
+		middleware := HTTPMetrics("/metrics")
+		wrapped := middleware(handler)
 
 		req := httptest.NewRequest("GET", "/unknown/path/with/dynamic/id", nil)
 		rec := httptest.NewRecorder()
@@ -191,6 +199,27 @@ func TestHTTPMetrics(t *testing.T) {
 		count := testutil.ToFloat64(RequestsTotal.WithLabelValues("GET", "/other", "404"))
 		if count < 1 {
 			t.Errorf("RequestsTotal count for /other = %f, want >= 1", count)
+		}
+	})
+
+	t.Run("uses custom metrics path for normalization", func(t *testing.T) {
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+
+		// Use a custom metrics path
+		middleware := HTTPMetrics("/custom/prometheus")
+		wrapped := middleware(handler)
+
+		req := httptest.NewRequest("GET", "/custom/prometheus", nil)
+		rec := httptest.NewRecorder()
+
+		wrapped.ServeHTTP(rec, req)
+
+		// Custom metrics path should be recognized
+		count := testutil.ToFloat64(RequestsTotal.WithLabelValues("GET", "/custom/prometheus", "200"))
+		if count < 1 {
+			t.Errorf("RequestsTotal count for custom metrics path = %f, want >= 1", count)
 		}
 	})
 }
@@ -229,33 +258,15 @@ func TestBusinessMetrics(t *testing.T) {
 		}
 	})
 
-	t.Run("active connections gauge", func(t *testing.T) {
-		// Set active connections
-		ActiveConnections.Set(5)
-
-		count := testutil.ToFloat64(ActiveConnections)
-		if count != 5 {
-			t.Errorf("ActiveConnections = %f, want 5", count)
-		}
-
-		// Increment and decrement
-		ActiveConnections.Inc()
-		count = testutil.ToFloat64(ActiveConnections)
-		if count != 6 {
-			t.Errorf("ActiveConnections after Inc = %f, want 6", count)
-		}
-
-		ActiveConnections.Dec()
-		count = testutil.ToFloat64(ActiveConnections)
-		if count != 5 {
-			t.Errorf("ActiveConnections after Dec = %f, want 5", count)
-		}
-	})
+	// Note: db_connections_active is now a GaugeFunc registered via RegisterDBMetrics.
+	// It reads from db.Stats().InUse and cannot be tested without a real database connection.
+	// See TestRegisterDBMetrics for integration testing.
 }
 
 // TestMetricsRegistration verifies all metrics are registered.
 func TestMetricsRegistration(t *testing.T) {
 	// These should not panic - they verify metrics are registered
+	// Note: db_connections_active is registered dynamically via RegisterDBMetrics
 	metrics := []prometheus.Collector{
 		RequestsTotal,
 		RequestDuration,
@@ -264,7 +275,6 @@ func TestMetricsRegistration(t *testing.T) {
 		LLMRequestsTotal,
 		LLMDuration,
 		ExportsTotal,
-		ActiveConnections,
 	}
 
 	for i, m := range metrics {

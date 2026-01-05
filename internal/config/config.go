@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/JonMunkholm/WebDbReader/internal/query"
 )
 
 // Config holds all application configuration.
@@ -57,11 +59,22 @@ type DBConfig struct {
 
 // QueryConfig holds query execution settings.
 type QueryConfig struct {
-	DefaultLimit        int
-	MaxLimit            int
-	MaxExportRows       int // Maximum rows allowed in CSV export (security limit)
-	Timeout             time.Duration
-	DefaultExampleQuery string
+	DefaultLimit           int
+	MaxLimit               int
+	MaxExportRows          int // Maximum rows allowed in CSV export (security limit)
+	Timeout                time.Duration
+	DefaultExampleQuery    string
+	BlockDangerousKeywords bool // Block INSERT, UPDATE, DELETE, etc. keywords (default: true)
+	BlockSystemTables      bool // Block pg_shadow, pg_authid, pg_settings, etc. (default: true)
+}
+
+// ValidationOptions converts QueryConfig settings to query.ValidationOptions.
+// This allows handlers to use the configured validation behavior.
+func (q QueryConfig) ValidationOptions() query.ValidationOptions {
+	return query.ValidationOptions{
+		BlockDangerousKeywords: q.BlockDangerousKeywords,
+		BlockSystemTables:      q.BlockSystemTables,
+	}
 }
 
 // TimeoutConfig holds operational timeout settings.
@@ -118,11 +131,13 @@ func Load() (*Config, error) {
 			ConnMaxIdleTime: envDuration("DB_CONN_MAX_IDLE_TIME", DefaultDBConnMaxIdleTime),
 		},
 		Query: QueryConfig{
-			DefaultLimit:        envInt("QUERY_DEFAULT_LIMIT", DefaultLimit),
-			MaxLimit:            envInt("QUERY_MAX_LIMIT", MaxLimit),
-			MaxExportRows:       envInt("QUERY_MAX_EXPORT_ROWS", MaxExportRows),
-			Timeout:             envDuration("QUERY_TIMEOUT", DefaultQueryTimeout),
-			DefaultExampleQuery: env("QUERY_EXAMPLE", DefaultExampleQuery),
+			DefaultLimit:           envInt("QUERY_DEFAULT_LIMIT", DefaultLimit),
+			MaxLimit:               envInt("QUERY_MAX_LIMIT", MaxLimit),
+			MaxExportRows:          envInt("QUERY_MAX_EXPORT_ROWS", MaxExportRows),
+			Timeout:                envDuration("QUERY_TIMEOUT", DefaultQueryTimeout),
+			DefaultExampleQuery:    env("QUERY_EXAMPLE", DefaultExampleQuery),
+			BlockDangerousKeywords: envBool("QUERY_BLOCK_DANGEROUS_KEYWORDS", true),
+			BlockSystemTables:      envBool("QUERY_BLOCK_SYSTEM_TABLES", true),
 		},
 		Timeouts: TimeoutConfig{
 			Startup:             envDuration("STARTUP_TIMEOUT", DefaultStartupTimeout),
@@ -133,7 +148,8 @@ func Load() (*Config, error) {
 		LLMSchema: LLMSchemaConfig{
 			IncludeComments:  envBool("LLM_SCHEMA_INCLUDE_COMMENTS", false),
 			IncludeRowCounts: envBool("LLM_SCHEMA_INCLUDE_ROW_COUNTS", false),
-			ExcludeTables:    envStringSlice("LLM_SCHEMA_EXCLUDE_TABLES", nil),
+			// Secure default: exclude PostgreSQL system tables from LLM context
+			ExcludeTables: envStringSlice("LLM_SCHEMA_EXCLUDE_TABLES", []string{"pg_*", "_*"}),
 		},
 		SchemaEndpoint: SchemaEndpointConfig{
 			IncludeComments: envBool("SCHEMA_INCLUDE_COMMENTS", false),

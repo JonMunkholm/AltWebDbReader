@@ -195,6 +195,15 @@ func TestDecode_InvalidJSON(t *testing.T) {
 	}
 }
 
+func TestDecode_OversizedInput(t *testing.T) {
+	// Create a cursor string that exceeds max length (4096 chars)
+	oversized := strings.Repeat("A", 5000)
+	_, err := Decode(oversized)
+	if err != ErrInvalidCursor {
+		t.Errorf("Decode(oversized) error = %v, want ErrInvalidCursor", err)
+	}
+}
+
 func TestDecode_MismatchedLengths(t *testing.T) {
 	// Manually create invalid cursor with mismatched lengths
 	c := &Cursor{
@@ -2507,5 +2516,196 @@ func TestBuildWhereClause_EndToEnd_DecodedCursor(t *testing.T) {
 	}
 	if v != 9007199254740993 {
 		t.Errorf("args[0] = %d, want 9007199254740993 (precision lost!)", v)
+	}
+}
+
+// =============================================================================
+// Offset Mode Tests
+// =============================================================================
+
+func TestCreateOffsetCursor(t *testing.T) {
+	c := CreateOffsetCursor(100)
+
+	if c.Mode != ModeOffset {
+		t.Errorf("Mode = %q, want %q", c.Mode, ModeOffset)
+	}
+	if c.Offset != 100 {
+		t.Errorf("Offset = %d, want 100", c.Offset)
+	}
+	if len(c.Values) != 0 {
+		t.Errorf("Values should be empty for offset cursor, got %v", c.Values)
+	}
+}
+
+func TestOffsetCursor_EncodeDecode(t *testing.T) {
+	tests := []struct {
+		name   string
+		offset int
+	}{
+		{"zero offset", 0},
+		{"small offset", 10},
+		{"large offset", 10000},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			original := CreateOffsetCursor(tt.offset)
+			encoded := Encode(original)
+
+			if encoded == "" {
+				t.Fatal("Encode returned empty string")
+			}
+
+			decoded, err := Decode(encoded)
+			if err != nil {
+				t.Fatalf("Decode error: %v", err)
+			}
+
+			if decoded.Mode != ModeOffset {
+				t.Errorf("Mode = %q, want %q", decoded.Mode, ModeOffset)
+			}
+			if decoded.Offset != tt.offset {
+				t.Errorf("Offset = %d, want %d", decoded.Offset, tt.offset)
+			}
+		})
+	}
+}
+
+func TestOffsetCursor_DecodeRejectsNegativeOffset(t *testing.T) {
+	// Manually create a cursor with negative offset (shouldn't happen in practice)
+	c := &Cursor{
+		Mode:   ModeOffset,
+		Offset: -1,
+	}
+
+	// Encoding should return empty string for invalid offset
+	encoded := Encode(c)
+	if encoded != "" {
+		t.Error("Encode should return empty string for negative offset")
+	}
+}
+
+func TestCursor_IsOffsetMode(t *testing.T) {
+	tests := []struct {
+		name     string
+		cursor   *Cursor
+		expected bool
+	}{
+		{"nil cursor", nil, false},
+		{"keyset cursor", &Cursor{Mode: ModeKeyset, Values: []any{1}, Columns: []string{"id"}, Ascending: []bool{true}}, false},
+		{"empty mode (defaults to keyset)", &Cursor{Values: []any{1}, Columns: []string{"id"}, Ascending: []bool{true}}, false},
+		{"offset cursor", &Cursor{Mode: ModeOffset, Offset: 10}, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.cursor.IsOffsetMode(); got != tt.expected {
+				t.Errorf("IsOffsetMode() = %v, want %v", got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestCursor_IsKeysetMode(t *testing.T) {
+	tests := []struct {
+		name     string
+		cursor   *Cursor
+		expected bool
+	}{
+		{"nil cursor", nil, false},
+		{"keyset cursor", &Cursor{Mode: ModeKeyset, Values: []any{1}, Columns: []string{"id"}, Ascending: []bool{true}}, true},
+		{"empty mode (defaults to keyset)", &Cursor{Values: []any{1}, Columns: []string{"id"}, Ascending: []bool{true}}, true},
+		{"offset cursor", &Cursor{Mode: ModeOffset, Offset: 10}, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.cursor.IsKeysetMode(); got != tt.expected {
+				t.Errorf("IsKeysetMode() = %v, want %v", got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestWrapForOffsetPagination(t *testing.T) {
+	tests := []struct {
+		name     string
+		query    string
+		limit    int
+		offset   int
+		expected string
+	}{
+		{
+			name:     "basic query",
+			query:    "SELECT * FROM users",
+			limit:    10,
+			offset:   0,
+			expected: "SELECT * FROM (SELECT * FROM users) AS _paged LIMIT 10",
+		},
+		{
+			name:     "with offset",
+			query:    "SELECT * FROM users",
+			limit:    10,
+			offset:   20,
+			expected: "SELECT * FROM (SELECT * FROM users) AS _paged LIMIT 10 OFFSET 20",
+		},
+		{
+			name:     "query with existing ORDER BY",
+			query:    "SELECT * FROM users ORDER BY id",
+			limit:    5,
+			offset:   10,
+			expected: "SELECT * FROM (SELECT * FROM users ORDER BY id) AS _paged LIMIT 5 OFFSET 10",
+		},
+		{
+			name:     "query with trailing semicolon",
+			query:    "SELECT * FROM users;",
+			limit:    10,
+			offset:   0,
+			expected: "SELECT * FROM (SELECT * FROM users) AS _paged LIMIT 10",
+		},
+		{
+			name:     "query with trailing whitespace and semicolon",
+			query:    "SELECT * FROM users  ; ",
+			limit:    10,
+			offset:   0,
+			expected: "SELECT * FROM (SELECT * FROM users) AS _paged LIMIT 10",
+		},
+		{
+			name:     "CTE query",
+			query:    "WITH active AS (SELECT * FROM users WHERE active) SELECT * FROM active",
+			limit:    10,
+			offset:   5,
+			expected: "SELECT * FROM (WITH active AS (SELECT * FROM users WHERE active) SELECT * FROM active) AS _paged LIMIT 10 OFFSET 5",
+		},
+		{
+			name:     "zero limit and offset",
+			query:    "SELECT * FROM users",
+			limit:    0,
+			offset:   0,
+			expected: "SELECT * FROM (SELECT * FROM users) AS _paged",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := WrapForOffsetPagination(tt.query, tt.limit, tt.offset)
+			if result != tt.expected {
+				t.Errorf("WrapForOffsetPagination() = %q, want %q", result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestDecode_UnknownModeRejected(t *testing.T) {
+	// Create a cursor with unknown mode
+	c := &Cursor{
+		Mode:   "invalid",
+		Offset: 10,
+	}
+
+	// Encoding should fail for unknown mode
+	encoded := Encode(c)
+	if encoded != "" {
+		t.Error("Encode should return empty string for unknown mode")
 	}
 }

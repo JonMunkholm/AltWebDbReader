@@ -39,11 +39,9 @@ import (
 
 // Sentinel errors for query validation failures.
 var (
-	// ErrEmptyQuery indicates the query string was empty or whitespace-only.
+	// ErrEmptyQuery indicates the query string was empty or whitespace-only,
+	// or contained only SQL comments with no actual statement.
 	ErrEmptyQuery = fmt.Errorf("query is required")
-
-	// ErrNotSelectQuery indicates the query doesn't start with a read-only statement.
-	ErrNotSelectQuery = fmt.Errorf("only read-only queries are allowed (SELECT, WITH, EXPLAIN, SHOW)")
 
 	// ErrDangerousKeyword indicates the query contains a forbidden SQL keyword.
 	// This is a secondary defense; the primary defense is read-only transactions.
@@ -58,6 +56,29 @@ var (
 	// modify session state even in read-only transactions.
 	ErrMultipleStatements = fmt.Errorf("multiple SQL statements are not permitted")
 )
+
+// ValidationOptions controls query validation behavior.
+// Use DefaultValidationOptions() for secure defaults.
+type ValidationOptions struct {
+	// BlockDangerousKeywords rejects queries containing INSERT, UPDATE, DELETE, etc.
+	// This is a secondary defense; the primary defense is read-only transactions.
+	// Default: true
+	BlockDangerousKeywords bool
+
+	// BlockSystemTables rejects queries accessing pg_shadow, pg_authid, pg_settings, etc.
+	// Set to false if you need to query pg_catalog tables.
+	// Default: true
+	BlockSystemTables bool
+}
+
+// DefaultValidationOptions returns secure default validation options.
+// Both dangerous keyword blocking and system table blocking are enabled.
+func DefaultValidationOptions() ValidationOptions {
+	return ValidationOptions{
+		BlockDangerousKeywords: true,
+		BlockSystemTables:      true,
+	}
+}
 
 // dangerousKeywords matches SQL statements that could modify data or schema.
 // This is a SECONDARY defense - the PRIMARY defense is read-only transactions.
@@ -207,16 +228,47 @@ func containsMultipleStatements(query string) bool {
 
 		// Check for semicolon - potential statement separator
 		if ch == ';' {
-			// Check if followed by non-whitespace
-			for j := i + 1; j < n; j++ {
+			// Check if followed by non-whitespace (excluding trailing comments)
+			j := i + 1
+			for j < n {
 				c := runes[j]
+				// Skip whitespace
 				if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+					j++
 					continue
 				}
-				// Found non-whitespace after semicolon
+				// Skip line comments
+				if c == '-' && j+1 < n && runes[j+1] == '-' {
+					j += 2
+					for j < n && runes[j] != '\n' {
+						j++
+					}
+					if j < n {
+						j++ // skip newline
+					}
+					continue
+				}
+				// Skip block comments
+				if c == '/' && j+1 < n && runes[j+1] == '*' {
+					depth := 1
+					j += 2
+					for j < n && depth > 0 {
+						if j+1 < n && runes[j] == '*' && runes[j+1] == '/' {
+							depth--
+							j += 2
+						} else if j+1 < n && runes[j] == '/' && runes[j+1] == '*' {
+							depth++
+							j += 2
+						} else {
+							j++
+						}
+					}
+					continue
+				}
+				// Found non-whitespace, non-comment after semicolon
 				return true
 			}
-			// Semicolon only followed by whitespace (trailing semicolon is OK)
+			// Semicolon only followed by whitespace/comments (trailing semicolon is OK)
 			return false
 		}
 	}
@@ -477,56 +529,65 @@ func containsDangerousKeyword(query string) bool {
 	return checkWord()
 }
 
-// Validate checks that a raw SQL string is a valid SELECT or CTE query.
+// Validate checks that a raw SQL string is a valid read-only query.
 // It returns the trimmed query on success, or an error describing the problem.
 //
-// Validation rules:
-//   - Query must not be empty
-//   - Query must start with SELECT or WITH (case-insensitive)
-//   - Query must not contain multiple statements (semicolon followed by non-whitespace)
+// This function uses DefaultValidationOptions() which enables all security checks.
+// Use ValidateWithOptions for fine-grained control over validation behavior.
+//
+// Validation rules (with default options):
+//   - Query must not be empty (including comment-only queries)
+//   - Query must be a single statement (no semicolon followed by another statement)
 //   - Query must not contain dangerous keywords (INSERT, UPDATE, DELETE, etc.)
 //   - Query must not access sensitive system tables (pg_shadow, pg_authid, pg_settings, etc.)
 //
 // Note: This is a secondary defense. The primary defense against write operations
 // is the read-only transaction used by Execute.
 func Validate(raw string) (string, error) {
+	return ValidateWithOptions(raw, DefaultValidationOptions())
+}
+
+// ValidateWithOptions checks that a raw SQL string is a valid read-only query
+// using the specified validation options.
+//
+// This allows fine-grained control over validation behavior:
+//   - Set BlockDangerousKeywords=false to allow INSERT/UPDATE/DELETE keywords
+//     (still blocked by read-only transaction)
+//   - Set BlockSystemTables=false to allow querying pg_catalog tables
+//
+// Core validations always applied:
+//   - Query must not be empty (including comment-only queries)
+//   - Query must be a single statement (no semicolon followed by another statement)
+func ValidateWithOptions(raw string, opts ValidationOptions) (string, error) {
 	query := strings.TrimSpace(raw)
 	if query == "" {
 		return "", ErrEmptyQuery
 	}
 
-	// First-pass filter: must start with a read-only statement
-	// Skip leading comments to find the actual statement start
+	// Check if query is only comments (no actual statement)
 	queryStart := skipLeadingCommentsAndWhitespace(query)
-	lowerStart := strings.ToLower(queryStart)
-	validPrefixes := []string{"select", "with", "explain", "show"}
-	hasValidPrefix := false
-	for _, prefix := range validPrefixes {
-		if strings.HasPrefix(lowerStart, prefix) {
-			hasValidPrefix = true
-			break
-		}
-	}
-	if !hasValidPrefix {
-		return "", ErrNotSelectQuery
+	if queryStart == "" {
+		return "", ErrEmptyQuery
 	}
 
-	// Reject multiple statements (semicolon followed by non-whitespace)
+	// Reject multiple statements (semicolon followed by non-whitespace/non-comment)
 	if containsMultipleStatements(query) {
 		return "", ErrMultipleStatements
 	}
 
-	// Secondary defense: reject queries with dangerous keywords anywhere
+	// Optional: reject queries with dangerous keywords anywhere
 	// This catches CTE attacks like: WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d
 	// Check only outside string literals to avoid false positives on values like 'drop'
-	if containsDangerousKeyword(query) {
+	if opts.BlockDangerousKeywords && containsDangerousKeyword(query) {
 		return "", ErrDangerousKeyword
 	}
 
-	// Block access to sensitive system tables that could expose credentials,
+	// Optional: block access to sensitive system tables that could expose credentials,
 	// configuration, or active session information
-	if sensitiveSystemTables.MatchString(query) || sensitiveInfoSchemaViews.MatchString(query) {
-		return "", ErrSystemTableAccess
+	if opts.BlockSystemTables {
+		if sensitiveSystemTables.MatchString(query) || sensitiveInfoSchemaViews.MatchString(query) {
+			return "", ErrSystemTableAccess
+		}
 	}
 
 	return query, nil

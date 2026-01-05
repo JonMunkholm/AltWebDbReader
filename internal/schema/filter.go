@@ -50,7 +50,17 @@ var promptInjectionPatterns = []*regexp.Regexp{
 // PII patterns to detect and redact from comments.
 // Unlike prompt injection patterns (which reject the entire comment),
 // these patterns redact only the sensitive portion while preserving context.
+//
+// IMPORTANT: Order matters! More specific patterns (like UUID) should come before
+// less specific ones (like phone numbers) to prevent partial matches.
 var piiPatterns = []*regexp.Regexp{
+	// UUID: 550e8400-e29b-41d4-a716-446655440000 (must be before phone pattern)
+	regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`),
+
+	// JWT tokens: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U
+	// (must be before long base64 pattern)
+	regexp.MustCompile(`eyJ[A-Za-z0-9_-]*\.eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*`),
+
 	// SSN: 123-45-6789
 	regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`),
 
@@ -71,6 +81,13 @@ var piiPatterns = []*regexp.Regexp{
 
 	// Sample/example data markers with values: Sample: xyz, Example: 123, test data: abc
 	regexp.MustCompile(`(?i)\b(sample|example|test[-_\s]?data|default)\s*[:=]\s*\S+`),
+
+	// Long hex strings (32+ chars): potential hashes, keys, secrets
+	regexp.MustCompile(`\b[0-9a-f]{32,}\b`),
+
+	// Long base64 strings (40+ chars): potential encoded secrets
+	// Requires word boundary or start to avoid matching mid-word
+	regexp.MustCompile(`\b[A-Za-z0-9+/]{40,}={0,2}`),
 }
 
 // ToTextFiltered serializes the schema with security filtering applied.
@@ -131,6 +148,13 @@ func tableToTextFiltered(t Table, opts FilterOptions) string {
 		sb.WriteString(": ")
 		sb.WriteString(col.Type)
 
+		// Show enum values inline if present
+		if len(col.EnumValues) > 0 {
+			sb.WriteString(" (enum: ")
+			sb.WriteString(strings.Join(col.EnumValues, ", "))
+			sb.WriteString(")")
+		}
+
 		var attrs []string
 		if col.IsPK {
 			attrs = append(attrs, "PK")
@@ -163,6 +187,16 @@ func tableToTextFiltered(t Table, opts FilterOptions) string {
 			}
 		}
 		sb.WriteString("\n")
+	}
+
+	// Include check constraints if present
+	if len(t.CheckConstraints) > 0 {
+		sb.WriteString("  CHECK CONSTRAINTS:\n")
+		for _, constraint := range t.CheckConstraints {
+			sb.WriteString("    - ")
+			sb.WriteString(constraint)
+			sb.WriteString("\n")
+		}
 	}
 
 	return sb.String()

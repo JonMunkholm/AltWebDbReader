@@ -24,20 +24,41 @@ import (
 	"strings"
 )
 
+// Pagination modes
+const (
+	ModeKeyset = "keyset" // Keyset pagination (efficient, uses ORDER BY values)
+	ModeOffset = "offset" // Offset pagination (fallback for complex queries)
+)
+
 // Cursor encodes pagination state for a query result.
-// It stores the ORDER BY column values from the last row, enabling
-// efficient keyset pagination.
+// Supports two modes:
+//   - Keyset mode: Stores ORDER BY column values for efficient WHERE-based pagination.
+//   - Offset mode: Stores the row offset for universal OFFSET/LIMIT pagination.
+//
+// Keyset mode is preferred for performance on large datasets. Offset mode is
+// used as a fallback when ORDER BY cannot be parsed (CTEs, subqueries, etc.).
 type Cursor struct {
+	// Mode indicates the pagination type: "keyset" or "offset".
+	// Empty string defaults to "keyset" for backward compatibility.
+	Mode string `json:"m,omitempty"`
+
+	// Keyset mode fields:
+
 	// Values holds the last row's values for each ORDER BY column.
 	// Values are stored as JSON-compatible types.
-	Values []any `json:"v"`
+	Values []any `json:"v,omitempty"`
 
 	// Columns holds the ORDER BY column names in order.
-	Columns []string `json:"c"`
+	Columns []string `json:"c,omitempty"`
 
 	// Ascending indicates the sort direction for each column.
 	// true = ASC, false = DESC
-	Ascending []bool `json:"a"`
+	Ascending []bool `json:"a,omitempty"`
+
+	// Offset mode fields:
+
+	// Offset is the row offset for the next page (offset mode only).
+	Offset int `json:"o,omitempty"`
 }
 
 // Errors returned by cursor operations.
@@ -50,11 +71,34 @@ var (
 )
 
 // Encode serializes a cursor to a URL-safe base64 string.
-// Returns an empty string if the cursor is nil or has no values.
+// Returns an empty string if the cursor is nil or invalid.
+//
+// For keyset mode: requires non-empty Values.
+// For offset mode: requires Offset >= 0.
 func Encode(c *Cursor) string {
-	if c == nil || len(c.Values) == 0 {
+	if c == nil {
 		return ""
 	}
+
+	// Validate based on mode
+	mode := c.Mode
+	if mode == "" {
+		mode = ModeKeyset // default
+	}
+
+	switch mode {
+	case ModeKeyset:
+		if len(c.Values) == 0 {
+			return ""
+		}
+	case ModeOffset:
+		if c.Offset < 0 {
+			return ""
+		}
+	default:
+		return "" // unknown mode
+	}
+
 	data, err := json.Marshal(c)
 	if err != nil {
 		return ""
@@ -74,6 +118,12 @@ func Decode(s string) (*Cursor, error) {
 		return nil, nil
 	}
 
+	// Limit cursor length to prevent DoS via oversized input
+	const maxCursorLength = 4096
+	if len(s) > maxCursorLength {
+		return nil, ErrInvalidCursor
+	}
+
 	data, err := base64.URLEncoding.DecodeString(s)
 	if err != nil {
 		return nil, ErrInvalidCursor
@@ -89,19 +139,35 @@ func Decode(s string) (*Cursor, error) {
 		return nil, ErrInvalidCursor
 	}
 
-	// Validate cursor structure
-	if len(c.Values) == 0 || len(c.Columns) == 0 {
-		return nil, ErrInvalidCursor
-	}
-	if len(c.Values) != len(c.Columns) || len(c.Ascending) != len(c.Columns) {
-		return nil, ErrInvalidCursor
+	// Determine mode (empty defaults to keyset for backward compatibility)
+	mode := c.Mode
+	if mode == "" {
+		mode = ModeKeyset
 	}
 
-	// Validate column names (prevent SQL injection)
-	for _, col := range c.Columns {
-		if !isValidColumnName(col) {
-			return nil, ErrInvalidColumnName
+	// Validate based on mode
+	switch mode {
+	case ModeKeyset:
+		// Validate keyset cursor structure
+		if len(c.Values) == 0 || len(c.Columns) == 0 {
+			return nil, ErrInvalidCursor
 		}
+		if len(c.Values) != len(c.Columns) || len(c.Ascending) != len(c.Columns) {
+			return nil, ErrInvalidCursor
+		}
+		// Validate column names (prevent SQL injection)
+		for _, col := range c.Columns {
+			if !isValidColumnName(col) {
+				return nil, ErrInvalidColumnName
+			}
+		}
+	case ModeOffset:
+		// Validate offset cursor structure
+		if c.Offset < 0 {
+			return nil, ErrInvalidCursor
+		}
+	default:
+		return nil, ErrInvalidCursor // unknown mode
 	}
 
 	return &c, nil
@@ -965,10 +1031,34 @@ func CreateFromRow(lastRow map[string]any, orderBy *OrderByInfo) *Cursor {
 	}
 
 	return &Cursor{
+		Mode:      ModeKeyset,
 		Values:    values,
 		Columns:   orderBy.Columns,
 		Ascending: orderBy.Ascending,
 	}
+}
+
+// CreateOffsetCursor creates an offset-mode cursor for the next page.
+// The offset should be the cumulative number of rows fetched so far.
+func CreateOffsetCursor(offset int) *Cursor {
+	return &Cursor{
+		Mode:   ModeOffset,
+		Offset: offset,
+	}
+}
+
+// IsOffsetMode returns true if the cursor uses offset-based pagination.
+func (c *Cursor) IsOffsetMode() bool {
+	return c != nil && c.Mode == ModeOffset
+}
+
+// IsKeysetMode returns true if the cursor uses keyset-based pagination.
+// Empty mode defaults to keyset for backward compatibility.
+func (c *Cursor) IsKeysetMode() bool {
+	if c == nil {
+		return false
+	}
+	return c.Mode == "" || c.Mode == ModeKeyset
 }
 
 // InjectWhereClause modifies a SQL query to include cursor-based pagination.
@@ -1013,6 +1103,36 @@ func InjectWhereClause(query string, c *Cursor) (string, []any, error) {
 		return beforeOrderBy + " AND (" + whereClause + ") " + afterOrderBy, values, nil
 	}
 	return beforeOrderBy + " WHERE " + whereClause + " " + afterOrderBy, values, nil
+}
+
+// WrapForOffsetPagination wraps a query for offset-based pagination.
+// The wrapped query uses a subquery to apply LIMIT and OFFSET.
+//
+// Format: SELECT * FROM (original_query) AS _paged LIMIT limit OFFSET offset
+//
+// This is used as a fallback for complex queries where ORDER BY parsing
+// is not possible (CTEs with subqueries, UNION constructs, etc.).
+//
+// Note: Any existing LIMIT/OFFSET in the original query will be preserved
+// in the subquery. The outer LIMIT/OFFSET controls pagination.
+func WrapForOffsetPagination(query string, limit, offset int) string {
+	// Strip trailing semicolons and whitespace
+	query = strings.TrimRight(query, " \t\n\r;")
+
+	// Wrap the query
+	wrapped := fmt.Sprintf("SELECT * FROM (%s) AS _paged", query)
+
+	// Add LIMIT
+	if limit > 0 {
+		wrapped = fmt.Sprintf("%s LIMIT %d", wrapped, limit)
+	}
+
+	// Add OFFSET
+	if offset > 0 {
+		wrapped = fmt.Sprintf("%s OFFSET %d", wrapped, offset)
+	}
+
+	return wrapped
 }
 
 // findMaxPlaceholder returns the highest $N placeholder number in the query,

@@ -35,6 +35,7 @@ import (
 	"github.com/JonMunkholm/WebDbReader/internal/config"
 	"github.com/JonMunkholm/WebDbReader/internal/handlers"
 	"github.com/JonMunkholm/WebDbReader/internal/llm"
+	"github.com/JonMunkholm/WebDbReader/internal/metrics"
 	"github.com/JonMunkholm/WebDbReader/internal/router"
 	"github.com/JonMunkholm/WebDbReader/internal/schema"
 	_ "github.com/lib/pq"
@@ -77,6 +78,9 @@ func New(cfg *config.Config, indexHTML string) (*App, error) {
 		return nil, err
 	}
 	slog.Info("database connected", "max_conns", cfg.DB.MaxOpenConns, "idle_conns", cfg.DB.MaxIdleConns)
+
+	// Register database connection metrics (GaugeFunc reads from db.Stats())
+	metrics.RegisterDBMetrics(db)
 
 	// Initialize schema cache
 	schemaCache := schema.NewCache()

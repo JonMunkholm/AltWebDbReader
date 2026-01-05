@@ -134,41 +134,41 @@ func TestValidate_InvalidQueries(t *testing.T) {
 			expectedErr: ErrEmptyQuery,
 		},
 
-		// Non-SELECT queries
+		// Dangerous statement keywords (blocked by dangerous keyword check)
 		{
 			name:        "INSERT statement",
 			input:       "INSERT INTO users VALUES (1, 'test')",
-			expectedErr: ErrNotSelectQuery,
+			expectedErr: ErrDangerousKeyword,
 		},
 		{
 			name:        "UPDATE statement",
 			input:       "UPDATE users SET name = 'hacked'",
-			expectedErr: ErrNotSelectQuery,
+			expectedErr: ErrDangerousKeyword,
 		},
 		{
 			name:        "DELETE statement",
 			input:       "DELETE FROM users",
-			expectedErr: ErrNotSelectQuery,
+			expectedErr: ErrDangerousKeyword,
 		},
 		{
 			name:        "DROP statement",
 			input:       "DROP TABLE users",
-			expectedErr: ErrNotSelectQuery,
+			expectedErr: ErrDangerousKeyword,
 		},
 		{
 			name:        "TRUNCATE statement",
 			input:       "TRUNCATE users",
-			expectedErr: ErrNotSelectQuery,
+			expectedErr: ErrDangerousKeyword,
 		},
 		{
 			name:        "ALTER statement",
 			input:       "ALTER TABLE users ADD COLUMN admin BOOLEAN",
-			expectedErr: ErrNotSelectQuery,
+			expectedErr: ErrDangerousKeyword,
 		},
 		{
 			name:        "CREATE statement",
 			input:       "CREATE TABLE evil (id INT)",
-			expectedErr: ErrNotSelectQuery,
+			expectedErr: ErrDangerousKeyword,
 		},
 
 		// CTE attacks (dangerous keywords in valid-looking queries)
@@ -202,22 +202,22 @@ func TestValidate_InvalidQueries(t *testing.T) {
 		{
 			name:        "only line comment",
 			input:       "-- just a comment",
-			expectedErr: ErrNotSelectQuery,
+			expectedErr: ErrEmptyQuery,
 		},
 		{
 			name:        "only block comment",
 			input:       "/* just a comment */",
-			expectedErr: ErrNotSelectQuery,
+			expectedErr: ErrEmptyQuery,
 		},
 		{
 			name:        "comment before INSERT (still invalid)",
 			input:       "-- sneaky\nINSERT INTO users VALUES (1)",
-			expectedErr: ErrNotSelectQuery,
+			expectedErr: ErrDangerousKeyword,
 		},
 		{
 			name:        "comment before DELETE (still invalid)",
 			input:       "/* try to hide */ DELETE FROM users",
-			expectedErr: ErrNotSelectQuery,
+			expectedErr: ErrDangerousKeyword,
 		},
 
 		// Additional dangerous keywords
@@ -302,6 +302,64 @@ func TestValidate_EdgeCases(t *testing.T) {
 			name:       "CTE with DELETE in WITH clause",
 			input:      "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
 			shouldPass: false, // DELETE is outside string literals
+		},
+		// New read-only statement types (VALUES, TABLE)
+		{
+			name:       "VALUES expression",
+			input:      "VALUES (1, 'hello'), (2, 'world')",
+			shouldPass: true,
+		},
+		{
+			name:       "TABLE statement",
+			input:      "TABLE users",
+			shouldPass: true,
+		},
+		{
+			name:       "VALUES in CTE",
+			input:      "WITH data AS (VALUES (1, 'a'), (2, 'b')) SELECT * FROM data",
+			shouldPass: true,
+		},
+		// EXPLAIN statements (read-only introspection)
+		{
+			name:       "EXPLAIN SELECT",
+			input:      "EXPLAIN SELECT * FROM users",
+			shouldPass: true,
+		},
+		{
+			name:       "EXPLAIN ANALYZE SELECT",
+			input:      "EXPLAIN ANALYZE SELECT * FROM users WHERE id = 1",
+			shouldPass: true,
+		},
+		{
+			name:       "EXPLAIN with options",
+			input:      "EXPLAIN (FORMAT JSON, ANALYZE, BUFFERS) SELECT COUNT(*) FROM users",
+			shouldPass: true,
+		},
+		{
+			name:       "EXPLAIN with CTE",
+			input:      "EXPLAIN WITH active AS (SELECT * FROM users WHERE active) SELECT * FROM active",
+			shouldPass: true,
+		},
+		// SHOW statements (read-only configuration inspection)
+		{
+			name:       "SHOW server_version",
+			input:      "SHOW server_version",
+			shouldPass: true,
+		},
+		{
+			name:       "SHOW ALL",
+			input:      "SHOW ALL",
+			shouldPass: true,
+		},
+		{
+			name:       "SHOW work_mem",
+			input:      "SHOW work_mem",
+			shouldPass: true,
+		},
+		{
+			name:       "SHOW with lowercase",
+			input:      "show timezone",
+			shouldPass: true,
 		},
 	}
 
@@ -650,7 +708,7 @@ func TestResult_Columns_Multiple(t *testing.T) {
 
 func TestErrors_AreDistinct(t *testing.T) {
 	// Ensure our sentinel errors are distinguishable
-	errors := []error{ErrEmptyQuery, ErrNotSelectQuery, ErrDangerousKeyword, ErrSystemTableAccess, ErrMultipleStatements}
+	errors := []error{ErrEmptyQuery, ErrDangerousKeyword, ErrSystemTableAccess, ErrMultipleStatements}
 	for i, err1 := range errors {
 		for j, err2 := range errors {
 			if i != j && err1 == err2 {
@@ -661,7 +719,7 @@ func TestErrors_AreDistinct(t *testing.T) {
 }
 
 func TestErrors_HaveMessages(t *testing.T) {
-	errors := []error{ErrEmptyQuery, ErrNotSelectQuery, ErrDangerousKeyword, ErrSystemTableAccess, ErrMultipleStatements}
+	errors := []error{ErrEmptyQuery, ErrDangerousKeyword, ErrSystemTableAccess, ErrMultipleStatements}
 	for _, err := range errors {
 		if err.Error() == "" {
 			t.Errorf("error %v should have a non-empty message", err)
@@ -1110,6 +1168,27 @@ func TestValidate_MultipleStatements(t *testing.T) {
 		{
 			name:        "trailing semicolon with whitespace",
 			input:       "SELECT 1 FROM t;   \n\t",
+			expectedErr: nil,
+		},
+		// Trailing comments after semicolon - should be allowed (single statement)
+		{
+			name:        "trailing semicolon with line comment",
+			input:       "SELECT 1; -- this is a comment",
+			expectedErr: nil,
+		},
+		{
+			name:        "trailing semicolon with block comment",
+			input:       "SELECT 1; /* trailing comment */",
+			expectedErr: nil,
+		},
+		{
+			name:        "trailing semicolon with multiple comments",
+			input:       "SELECT 1; -- line\n/* block */ -- another",
+			expectedErr: nil,
+		},
+		{
+			name:        "trailing semicolon with whitespace and comment",
+			input:       "SELECT 1;   \n  -- comment at end",
 			expectedErr: nil,
 		},
 
@@ -1796,5 +1875,225 @@ func TestExecute_DelegatesToExecuteWithArgs(t *testing.T) {
 
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+// =============================================================================
+// ValidateWithOptions Tests
+// =============================================================================
+
+func TestValidateWithOptions_DefaultOptions(t *testing.T) {
+	opts := DefaultValidationOptions()
+
+	// Default options should block dangerous keywords and system tables
+	if !opts.BlockDangerousKeywords {
+		t.Error("DefaultValidationOptions().BlockDangerousKeywords should be true")
+	}
+	if !opts.BlockSystemTables {
+		t.Error("DefaultValidationOptions().BlockSystemTables should be true")
+	}
+
+	// Verify Validate uses default options
+	_, err := Validate("DELETE FROM users")
+	if err != ErrDangerousKeyword {
+		t.Errorf("Validate should use default options; got error %v, want ErrDangerousKeyword", err)
+	}
+}
+
+func TestValidateWithOptions_BlockDangerousKeywordsDisabled(t *testing.T) {
+	opts := ValidationOptions{
+		BlockDangerousKeywords: false,
+		BlockSystemTables:      true,
+	}
+
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "INSERT allowed when keywords disabled",
+			input: "INSERT INTO users VALUES (1)",
+		},
+		{
+			name:  "DELETE allowed when keywords disabled",
+			input: "DELETE FROM users",
+		},
+		{
+			name:  "UPDATE allowed when keywords disabled",
+			input: "UPDATE users SET name = 'test'",
+		},
+		{
+			name:  "DROP allowed when keywords disabled",
+			input: "DROP TABLE users",
+		},
+		{
+			name:  "CTE with DELETE allowed when keywords disabled",
+			input: "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ValidateWithOptions(tt.input, opts)
+			if err != nil {
+				t.Errorf("ValidateWithOptions(%q) with BlockDangerousKeywords=false: unexpected error %v", tt.input, err)
+			}
+		})
+	}
+}
+
+func TestValidateWithOptions_BlockSystemTablesDisabled(t *testing.T) {
+	opts := ValidationOptions{
+		BlockDangerousKeywords: true,
+		BlockSystemTables:      false,
+	}
+
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "pg_settings allowed when system tables disabled",
+			input: "SELECT * FROM pg_settings",
+		},
+		{
+			name:  "pg_shadow allowed when system tables disabled",
+			input: "SELECT * FROM pg_shadow",
+		},
+		{
+			name:  "pg_catalog.pg_authid allowed when system tables disabled",
+			input: "SELECT * FROM pg_catalog.pg_authid",
+		},
+		{
+			name:  "pg_stat_activity allowed when system tables disabled",
+			input: "SELECT * FROM pg_stat_activity",
+		},
+		{
+			name:  "information_schema.table_privileges allowed when system tables disabled",
+			input: "SELECT * FROM information_schema.table_privileges",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ValidateWithOptions(tt.input, opts)
+			if err != nil {
+				t.Errorf("ValidateWithOptions(%q) with BlockSystemTables=false: unexpected error %v", tt.input, err)
+			}
+		})
+	}
+}
+
+func TestValidateWithOptions_BothBlocksDisabled(t *testing.T) {
+	opts := ValidationOptions{
+		BlockDangerousKeywords: false,
+		BlockSystemTables:      false,
+	}
+
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "DELETE with pg_shadow access",
+			input: "DELETE FROM pg_shadow",
+		},
+		{
+			name:  "INSERT into pg_authid",
+			input: "INSERT INTO pg_authid VALUES (1)",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ValidateWithOptions(tt.input, opts)
+			if err != nil {
+				t.Errorf("ValidateWithOptions(%q) with both blocks disabled: unexpected error %v", tt.input, err)
+			}
+		})
+	}
+}
+
+func TestValidateWithOptions_CoreValidationsAlwaysApply(t *testing.T) {
+	// Even with all options disabled, core validations should apply
+	opts := ValidationOptions{
+		BlockDangerousKeywords: false,
+		BlockSystemTables:      false,
+	}
+
+	tests := []struct {
+		name        string
+		input       string
+		expectedErr error
+	}{
+		{
+			name:        "empty query still rejected",
+			input:       "",
+			expectedErr: ErrEmptyQuery,
+		},
+		{
+			name:        "whitespace only still rejected",
+			input:       "   \n\t  ",
+			expectedErr: ErrEmptyQuery,
+		},
+		{
+			name:        "comment only still rejected",
+			input:       "-- just a comment",
+			expectedErr: ErrEmptyQuery,
+		},
+		{
+			name:        "multiple statements still rejected",
+			input:       "SELECT 1; SELECT 2",
+			expectedErr: ErrMultipleStatements,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ValidateWithOptions(tt.input, opts)
+			if err != tt.expectedErr {
+				t.Errorf("ValidateWithOptions(%q) error = %v, want %v", tt.input, err, tt.expectedErr)
+			}
+		})
+	}
+}
+
+func TestValidateWithOptions_ValidQueriesWithAllBlocks(t *testing.T) {
+	// With all blocks enabled, valid read-only queries should still pass
+	opts := DefaultValidationOptions()
+
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "simple SELECT",
+			input: "SELECT 1",
+		},
+		{
+			name:  "VALUES statement",
+			input: "VALUES (1, 'hello')",
+		},
+		{
+			name:  "TABLE statement",
+			input: "TABLE users",
+		},
+		{
+			name:  "CTE with VALUES",
+			input: "WITH data AS (VALUES (1), (2)) SELECT * FROM data",
+		},
+		{
+			name:  "trailing semicolon with comment",
+			input: "SELECT 1; -- end of query",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ValidateWithOptions(tt.input, opts)
+			if err != nil {
+				t.Errorf("ValidateWithOptions(%q) unexpected error: %v", tt.input, err)
+			}
+		})
 	}
 }

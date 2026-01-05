@@ -30,11 +30,13 @@ import (
 func testConfig() *config.Config {
 	return &config.Config{
 		Query: config.QueryConfig{
-			DefaultLimit:        100,
-			MaxLimit:            1000,
-			MaxExportRows:       100000,
-			Timeout:             5 * time.Second,
-			DefaultExampleQuery: "SELECT 1;",
+			DefaultLimit:           100,
+			MaxLimit:               1000,
+			MaxExportRows:          100000,
+			Timeout:                5 * time.Second,
+			DefaultExampleQuery:    "SELECT 1;",
+			BlockDangerousKeywords: true, // Secure default: block INSERT, UPDATE, DELETE, etc.
+			BlockSystemTables:      true, // Secure default: block pg_shadow, pg_authid, etc.
 		},
 		Timeouts: config.TimeoutConfig{
 			SchemaLoad:          10 * time.Second,
@@ -857,37 +859,47 @@ func TestSchemaRefresh_Success(t *testing.T) {
 	h, mock, cleanup := setupTestHandler(t)
 	defer cleanup()
 
-	// Mock the schema loading queries
+	// Mock the schema loading queries in order:
+	// tableNames -> enumTypes -> columns -> primaryKeys -> foreignKeys -> rowEstimates -> checkConstraints
+
 	// 1. Get table names
 	tableRows := sqlmock.NewRows([]string{"table_name"}).
 		AddRow("users").
 		AddRow("orders")
 	mock.ExpectQuery("SELECT table_name").WillReturnRows(tableRows)
 
-	// 2. Get columns
-	columnRows := sqlmock.NewRows([]string{"table_name", "column_name", "data_type", "nullable", "comment"}).
-		AddRow("users", "id", "integer", false, "").
-		AddRow("users", "name", "text", true, "").
-		AddRow("orders", "id", "integer", false, "").
-		AddRow("orders", "user_id", "integer", false, "")
+	// 2. Get enum types
+	enumRows := sqlmock.NewRows([]string{"typname", "enumlabel"})
+	mock.ExpectQuery("SELECT t.typname, e.enumlabel").WillReturnRows(enumRows)
+
+	// 3. Get columns (now includes udt_name for enum resolution)
+	columnRows := sqlmock.NewRows([]string{"table_name", "column_name", "data_type", "nullable", "comment", "udt_name"}).
+		AddRow("users", "id", "integer", false, "", "int4").
+		AddRow("users", "name", "text", true, "", "text").
+		AddRow("orders", "id", "integer", false, "", "int4").
+		AddRow("orders", "user_id", "integer", false, "", "int4")
 	mock.ExpectQuery("SELECT").WillReturnRows(columnRows)
 
-	// 3. Get primary keys
+	// 4. Get primary keys
 	pkRows := sqlmock.NewRows([]string{"table_name", "column_name"}).
 		AddRow("users", "id").
 		AddRow("orders", "id")
 	mock.ExpectQuery("SELECT").WillReturnRows(pkRows)
 
-	// 4. Get foreign keys
+	// 5. Get foreign keys
 	fkRows := sqlmock.NewRows([]string{"table_name", "column_name", "foreign_table", "foreign_column"}).
 		AddRow("orders", "user_id", "users", "id")
 	mock.ExpectQuery("SELECT").WillReturnRows(fkRows)
 
-	// 5. Get row estimates
+	// 6. Get row estimates
 	estimateRows := sqlmock.NewRows([]string{"relname", "reltuples"}).
 		AddRow("users", int64(1000)).
 		AddRow("orders", int64(5000))
 	mock.ExpectQuery("SELECT relname").WillReturnRows(estimateRows)
+
+	// 7. Get check constraints
+	checkRows := sqlmock.NewRows([]string{"table_name", "check_clause"})
+	mock.ExpectQuery("SELECT tc.table_name, cc.check_clause").WillReturnRows(checkRows)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/schema/refresh", nil)
 	rr := httptest.NewRecorder()
@@ -1726,7 +1738,7 @@ func TestRowToMap_MultipleDuplicates(t *testing.T) {
 	}
 }
 
-func TestQuery_DuplicateColumnsDisablesCursor(t *testing.T) {
+func TestQuery_DuplicateColumnsFallsBackToOffsetMode(t *testing.T) {
 	h, mock, cleanup := setupTestHandler(t)
 	defer cleanup()
 
@@ -1769,23 +1781,24 @@ func TestQuery_DuplicateColumnsDisablesCursor(t *testing.T) {
 		t.Errorf("expected 2 rows, got %v", rowsData)
 	}
 
-	// Key assertion: hasMore should be true, but no cursor should be returned
+	// Key assertion: hasMore should be true, and offset cursor should be returned
+	// (dual-mode pagination falls back to offset mode when keyset fails)
 	if resp.Meta == nil {
 		t.Fatal("expected meta to be present")
 	}
 	if !resp.Meta.HasMore {
 		t.Error("expected has_more=true when results exceed limit")
 	}
-	if resp.Meta.NextCursor != "" {
-		t.Errorf("expected no cursor when duplicate columns exist, got %s", resp.Meta.NextCursor)
+	if resp.Meta.NextCursor == "" {
+		t.Error("expected offset cursor when duplicate columns cause keyset fallback")
 	}
 
-	// Verify pagination_disabled and pagination_reason are set to inform the client
-	if !resp.Meta.PaginationDisabled {
-		t.Error("expected pagination_disabled=true when cursor creation fails")
+	// Verify offset mode was selected and reason is explained
+	if resp.Meta.PaginationMode != "offset" {
+		t.Errorf("expected pagination_mode=offset for duplicate columns, got %s", resp.Meta.PaginationMode)
 	}
 	if resp.Meta.PaginationReason == "" {
-		t.Error("expected pagination_reason to explain why pagination is unavailable")
+		t.Error("expected pagination_reason to explain offset mode selection")
 	}
 	if !strings.Contains(resp.Meta.PaginationReason, "duplicate column") {
 		t.Errorf("expected pagination_reason to mention duplicate columns, got: %s", resp.Meta.PaginationReason)
@@ -1793,5 +1806,234 @@ func TestQuery_DuplicateColumnsDisablesCursor(t *testing.T) {
 
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Dual-Mode Pagination Tests
+// -----------------------------------------------------------------------------
+
+func TestQuery_KeysetModeForSimpleQuery(t *testing.T) {
+	h, mock, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	// Query with ORDER BY should use keyset mode
+	rows := sqlmock.NewRows([]string{"id", "name"}).
+		AddRow(1, "Alice").
+		AddRow(2, "Bob").
+		AddRow(3, "Charlie") // 3rd row triggers hasMore
+
+	mock.ExpectBegin()
+	// Simple query with ORDER BY - keyset pagination injects LIMIT
+	mock.ExpectQuery(`SELECT \* FROM users ORDER BY id LIMIT 3`).WillReturnRows(rows)
+	mock.ExpectRollback()
+
+	body := `{"query": "SELECT * FROM users ORDER BY id", "limit": 2}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/query", strings.NewReader(body))
+	rr := httptest.NewRecorder()
+
+	h.Query(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	resp := parseResponse(t, rr.Body.Bytes())
+	if !resp.Success {
+		t.Fatalf("expected success, got error: %+v", resp.Error)
+	}
+
+	// Verify keyset mode
+	if resp.Meta.PaginationMode != "keyset" {
+		t.Errorf("expected pagination_mode=keyset, got %s", resp.Meta.PaginationMode)
+	}
+
+	// Verify cursor was created
+	if resp.Meta.HasMore && resp.Meta.NextCursor == "" {
+		t.Error("expected next_cursor when has_more=true in keyset mode")
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+func TestQuery_OffsetModeForQueryWithoutOrderBy(t *testing.T) {
+	h, mock, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	// Query without ORDER BY should use offset mode
+	rows := sqlmock.NewRows([]string{"id", "name"}).
+		AddRow(1, "Alice").
+		AddRow(2, "Bob").
+		AddRow(3, "Charlie") // 3rd row triggers hasMore
+
+	mock.ExpectBegin()
+	// Offset mode wraps the query
+	mock.ExpectQuery(`SELECT \* FROM \(SELECT \* FROM users\) AS _paged LIMIT 3`).WillReturnRows(rows)
+	mock.ExpectRollback()
+
+	body := `{"query": "SELECT * FROM users", "limit": 2}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/query", strings.NewReader(body))
+	rr := httptest.NewRecorder()
+
+	h.Query(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	resp := parseResponse(t, rr.Body.Bytes())
+	if !resp.Success {
+		t.Fatalf("expected success, got error: %+v", resp.Error)
+	}
+
+	// Verify offset mode
+	if resp.Meta.PaginationMode != "offset" {
+		t.Errorf("expected pagination_mode=offset, got %s", resp.Meta.PaginationMode)
+	}
+
+	// Verify cursor was created (offset mode can always create cursors)
+	if resp.Meta.HasMore && resp.Meta.NextCursor == "" {
+		t.Error("expected next_cursor when has_more=true in offset mode")
+	}
+
+	// Pagination should NOT be disabled in offset mode
+	if resp.Meta.PaginationDisabled {
+		t.Error("pagination_disabled should be false in offset mode")
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+func TestQuery_OffsetCursorContinuation(t *testing.T) {
+	h, mock, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	// Create an offset cursor for page 2 (offset=2)
+	offsetCursor := cursor.CreateOffsetCursor(2)
+	cursorStr := cursor.Encode(offsetCursor)
+
+	rows := sqlmock.NewRows([]string{"id", "name"}).
+		AddRow(3, "Charlie").
+		AddRow(4, "Diana").
+		AddRow(5, "Eve") // 3rd row triggers hasMore
+
+	mock.ExpectBegin()
+	// Offset cursor should wrap with OFFSET
+	mock.ExpectQuery(`SELECT \* FROM \(SELECT \* FROM users\) AS _paged LIMIT 3 OFFSET 2`).WillReturnRows(rows)
+	mock.ExpectRollback()
+
+	body := `{"query": "SELECT * FROM users", "cursor": "` + cursorStr + `", "limit": 2}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/query", strings.NewReader(body))
+	rr := httptest.NewRecorder()
+
+	h.Query(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	resp := parseResponse(t, rr.Body.Bytes())
+	if !resp.Success {
+		t.Fatalf("expected success, got error: %+v", resp.Error)
+	}
+
+	// Verify offset mode
+	if resp.Meta.PaginationMode != "offset" {
+		t.Errorf("expected pagination_mode=offset, got %s", resp.Meta.PaginationMode)
+	}
+
+	// Verify has_more and next_cursor
+	if !resp.Meta.HasMore {
+		t.Error("expected has_more=true")
+	}
+	if resp.Meta.NextCursor == "" {
+		t.Error("expected next_cursor for page 3")
+	}
+
+	// Decode next cursor and verify offset is 4 (2 + 2 rows returned)
+	nextCursor, err := cursor.Decode(resp.Meta.NextCursor)
+	if err != nil {
+		t.Fatalf("failed to decode next cursor: %v", err)
+	}
+	if nextCursor.Offset != 4 {
+		t.Errorf("expected next cursor offset=4, got %d", nextCursor.Offset)
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+func TestQuery_HasMoreOnlyTrueWhenNextCursorExists(t *testing.T) {
+	h, mock, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	// Return exactly limit rows (no hasMore)
+	rows := sqlmock.NewRows([]string{"id", "name"}).
+		AddRow(1, "Alice").
+		AddRow(2, "Bob")
+
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT \* FROM users ORDER BY id LIMIT 3`).WillReturnRows(rows)
+	mock.ExpectRollback()
+
+	body := `{"query": "SELECT * FROM users ORDER BY id", "limit": 2}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/query", strings.NewReader(body))
+	rr := httptest.NewRecorder()
+
+	h.Query(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	resp := parseResponse(t, rr.Body.Bytes())
+
+	// Verify has_more is false and no cursor
+	if resp.Meta.HasMore {
+		t.Error("expected has_more=false when no more rows")
+	}
+	if resp.Meta.NextCursor != "" {
+		t.Errorf("expected no next_cursor when has_more=false, got %s", resp.Meta.NextCursor)
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+func TestQuery_KeysetCursorWithoutOrderByFails(t *testing.T) {
+	h, _, cleanup := setupTestHandler(t)
+	defer cleanup()
+
+	// Create a keyset cursor (has Values, Columns, Ascending)
+	keysetCursor := &cursor.Cursor{
+		Values:    []any{10},
+		Columns:   []string{"id"},
+		Ascending: []bool{true},
+	}
+	cursorStr := cursor.Encode(keysetCursor)
+
+	// Query without ORDER BY - keyset cursor should fail
+	body := `{"query": "SELECT * FROM users", "cursor": "` + cursorStr + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/query", strings.NewReader(body))
+	rr := httptest.NewRecorder()
+
+	h.Query(rr, req)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected status 400, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	resp := parseResponse(t, rr.Body.Bytes())
+	if resp.Error == nil {
+		t.Error("expected error for keyset cursor without ORDER BY")
+	}
+	if resp.Error != nil && !strings.Contains(resp.Error.Message, "keyset cursor requires parseable ORDER BY") {
+		t.Errorf("expected error about keyset cursor needing ORDER BY, got: %s", resp.Error.Message)
 	}
 }

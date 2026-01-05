@@ -43,34 +43,47 @@ func (w *statusWriter) Unwrap() http.ResponseWriter {
 // HTTPMetrics returns middleware that records HTTP request metrics.
 // It captures request count, duration, method, path, and status code.
 //
+// The metricsPath parameter specifies the path used for the metrics endpoint,
+// allowing proper normalization regardless of configuration.
+//
 // Path normalization prevents cardinality explosion by grouping dynamic
 // segments. For example, UUIDs and numeric IDs are not included as labels.
-func HTTPMetrics(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
+func HTTPMetrics(metricsPath string) func(http.Handler) http.Handler {
+	// Default to /metrics if not specified
+	if metricsPath == "" {
+		metricsPath = "/metrics"
+	}
 
-		// Wrap response writer to capture status code
-		wrapped := &statusWriter{
-			ResponseWriter: w,
-			status:         http.StatusOK, // Default if WriteHeader never called
-		}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := time.Now()
 
-		// Process request
-		next.ServeHTTP(wrapped, r)
+			// Wrap response writer to capture status code
+			wrapped := &statusWriter{
+				ResponseWriter: w,
+				status:         http.StatusOK, // Default if WriteHeader never called
+			}
 
-		// Record metrics
-		duration := time.Since(start).Seconds()
-		status := strconv.Itoa(wrapped.status)
-		path := normalizePath(r.URL.Path)
+			// Process request
+			next.ServeHTTP(wrapped, r)
 
-		RequestsTotal.WithLabelValues(r.Method, path, status).Inc()
-		RequestDuration.WithLabelValues(r.Method, path).Observe(duration)
-	})
+			// Record metrics
+			duration := time.Since(start).Seconds()
+			status := strconv.Itoa(wrapped.status)
+			path := normalizePathWithMetrics(r.URL.Path, metricsPath)
+
+			RequestsTotal.WithLabelValues(r.Method, path, status).Inc()
+			RequestDuration.WithLabelValues(r.Method, path).Observe(duration)
+		})
+	}
 }
 
-// normalizePath reduces label cardinality by normalizing dynamic path segments.
+// normalizePathWithMetrics reduces label cardinality by normalizing dynamic path segments.
 // It keeps the route structure but removes variable parts that would cause
 // metric explosion (like user IDs, UUIDs, etc.).
+//
+// The metricsPath parameter ensures the configured metrics endpoint is recognized
+// as a known static path, regardless of its configured value.
 //
 // Examples:
 //   - /api/v1/query          -> /api/v1/query
@@ -79,7 +92,7 @@ func HTTPMetrics(next http.Handler) http.Handler {
 //
 // Currently WebDbReader has static routes, so this function primarily
 // ensures consistency and prepares for future dynamic routes.
-func normalizePath(path string) string {
+func normalizePathWithMetrics(path, metricsPath string) string {
 	// Normalize empty path to root
 	if path == "" {
 		return "/"
@@ -95,12 +108,16 @@ func normalizePath(path string) string {
 		path = strings.TrimSuffix(path, "/")
 	}
 
+	// Check if this is the configured metrics path
+	if path == metricsPath {
+		return path
+	}
+
 	// Known static paths - return as-is for performance
 	// This covers all current WebDbReader routes
 	switch path {
 	case "/",
 		"/health", "/healthz", "/ready", "/readyz",
-		"/metrics",
 		"/api/v1/query", "/api/v1/export", "/api/v1/schema",
 		"/api/v1/schema/refresh", "/api/v1/generate-sql",
 		// Legacy routes (redirects)

@@ -12,6 +12,8 @@
 package router
 
 import (
+	"crypto/subtle"
+	"errors"
 	"log/slog"
 	"net/http"
 	"os"
@@ -111,6 +113,7 @@ type CORSConfig struct {
 	Headers     []string // Allowed request headers
 	MaxAge      int      // Preflight cache duration in seconds
 	Credentials bool     // Allow credentials (cookies, auth headers)
+	Strict      bool     // Fail startup on invalid configuration (e.g., credentials + wildcard)
 }
 
 // DefaultCORSConfig returns conservative defaults with CORS disabled.
@@ -123,6 +126,7 @@ func DefaultCORSConfig() CORSConfig {
 		Headers:     append([]string{}, defaultCORSHeaders...),
 		MaxAge:      DefaultCORSMaxAge,
 		Credentials: false,
+		Strict:      false,
 	}
 }
 
@@ -134,6 +138,7 @@ func DefaultCORSConfig() CORSConfig {
 //   - CORS_HEADERS: comma-separated list of allowed headers (default: common headers)
 //   - CORS_MAX_AGE: preflight cache duration in seconds (default: 86400)
 //   - CORS_CREDENTIALS: "true" or "false" (default: false)
+//   - CORS_STRICT: "true" or "false" (default: false) - fail startup on invalid config
 func CORSConfigFromEnv() CORSConfig {
 	cfg := DefaultCORSConfig()
 
@@ -163,7 +168,35 @@ func CORSConfigFromEnv() CORSConfig {
 		cfg.Credentials = parseBoolEnv(v)
 	}
 
+	if v := strings.TrimSpace(os.Getenv("CORS_STRICT")); v != "" {
+		cfg.Strict = parseBoolEnv(v)
+	}
+
 	return cfg
+}
+
+// ErrCORSCredentialsWithWildcard indicates an invalid CORS configuration where
+// credentials are enabled with wildcard origins.
+var ErrCORSCredentialsWithWildcard = errors.New("CORS credentials cannot be used with wildcard origins; browsers will reject these responses")
+
+// ValidateCORSConfig checks the CORS configuration for common misconfigurations.
+// Returns an error if credentials are enabled with wildcard origins, which browsers reject.
+func ValidateCORSConfig(cfg CORSConfig) error {
+	// Only validate if CORS is enabled
+	if !cfg.Enabled {
+		return nil
+	}
+
+	// Check for credentials + wildcard misconfiguration
+	if cfg.Credentials {
+		for _, origin := range cfg.Origins {
+			if origin == "*" {
+				return ErrCORSCredentialsWithWildcard
+			}
+		}
+	}
+
+	return nil
 }
 
 // parseBoolEnv parses common boolean representations from environment variables.
@@ -438,15 +471,7 @@ func metricsAuth(token string) func(http.Handler) http.Handler {
 
 // secureCompare performs constant-time string comparison to prevent timing attacks.
 func secureCompare(a, b string) bool {
-	// Use crypto/subtle for constant-time comparison
-	if len(a) != len(b) {
-		return false
-	}
-	var result byte
-	for i := 0; i < len(a); i++ {
-		result |= a[i] ^ b[i]
-	}
-	return result == 0
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
 // New creates a chi.Router with all routes and middleware configured.
@@ -493,6 +518,18 @@ func secureCompare(a, b string) bool {
 //   - POST /schema/refresh -> 308 redirect to /api/v1/schema/refresh
 //   - POST /generate-sql -> 308 redirect to /api/v1/generate-sql
 func New(h Handlers, cfg Config) chi.Router {
+	// Validate CORS configuration before creating router
+	if err := ValidateCORSConfig(cfg.CORS); err != nil {
+		slog.Warn("CORS configuration issue detected",
+			"error", err.Error(),
+			"credentials", cfg.CORS.Credentials,
+			"origins", cfg.CORS.Origins,
+			"recommendation", "either disable credentials or specify explicit origins instead of wildcard")
+		if cfg.CORS.Strict {
+			panic("CORS configuration error: " + err.Error())
+		}
+	}
+
 	r := chi.NewRouter()
 
 	// Panic recovery must be first to catch panics from all subsequent middleware
@@ -508,7 +545,7 @@ func New(h Handlers, cfg Config) chi.Router {
 	// Metrics middleware - collect HTTP metrics for all requests (if enabled)
 	// This runs early to capture accurate timing including auth/rate-limiting
 	if cfg.Metrics.Enabled {
-		r.Use(metrics.HTTPMetrics)
+		r.Use(metrics.HTTPMetrics(cfg.Metrics.Path))
 	}
 
 	// Health endpoints - global middleware only (panic recovery, request ID, logging, metrics)

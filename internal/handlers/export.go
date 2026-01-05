@@ -25,7 +25,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	validatedQuery, err := query.Validate(req.Query)
+	validatedQuery, err := query.ValidateWithOptions(req.Query, h.cfg.Query.ValidationOptions())
 	if err != nil {
 		metrics.ExportsTotal.WithLabelValues(metrics.StatusError).Inc()
 		response.Write(w, http.StatusBadRequest, response.Err(response.CodeValidationError, err.Error()))
@@ -50,6 +50,16 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 	}
 	defer result.Close()
 
+	// Pre-flight validation: ensure we have columns before committing to CSV response.
+	// This allows returning a JSON error envelope if something is fundamentally wrong.
+	columns := result.Columns()
+	if len(columns) == 0 {
+		metrics.ExportsTotal.WithLabelValues(metrics.StatusError).Inc()
+		response.Write(w, http.StatusInternalServerError, response.Err(response.CodeInternalError, "query returned no columns"))
+		return
+	}
+
+	// Commit to CSV format - after this point, errors cannot return JSON
 	w.Header().Set("Content-Type", "text/csv")
 	w.Header().Set("Content-Disposition", "attachment; filename=export.csv")
 
@@ -57,7 +67,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 	defer csvWriter.Flush()
 
 	// Write column headers
-	if err := csvWriter.Write(result.Columns()); err != nil {
+	if err := csvWriter.Write(columns); err != nil {
 		metrics.ExportsTotal.WithLabelValues(metrics.StatusError).Inc()
 		slog.Error("CSV export error writing headers", "error", err)
 		return

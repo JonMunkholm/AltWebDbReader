@@ -62,19 +62,21 @@ type Cache struct {
 
 // Table represents a database table and its structure.
 type Table struct {
-	Name        string       // Table name (e.g., "users")
-	Columns     []Column     // Columns in the table
-	ForeignKeys []ForeignKey // Foreign key relationships
-	RowEstimate int64        // Approximate row count from PostgreSQL statistics
+	Name             string       // Table name (e.g., "users")
+	Columns          []Column     // Columns in the table
+	ForeignKeys      []ForeignKey // Foreign key relationships
+	RowEstimate      int64        // Approximate row count from PostgreSQL statistics
+	CheckConstraints []string     // CHECK constraint expressions (e.g., "age >= 0")
 }
 
 // Column represents a table column.
 type Column struct {
-	Name     string // Column name (e.g., "id", "email")
-	Type     string // Column data type (e.g., "integer", "text", "timestamp")
-	Nullable bool   // Whether NULL values are allowed
-	IsPK     bool   // Whether this column is part of the primary key
-	Comment  string // Column comment from PostgreSQL, if any
+	Name       string   // Column name (e.g., "id", "email")
+	Type       string   // Column data type (e.g., "integer", "text", "timestamp")
+	Nullable   bool     // Whether NULL values are allowed
+	IsPK       bool     // Whether this column is part of the primary key
+	Comment    string   // Column comment from PostgreSQL, if any
+	EnumValues []string // For enum types, the list of allowed values
 }
 
 // ForeignKey represents a foreign key relationship between tables.
@@ -104,16 +106,28 @@ func (t Table) DeepCopy() Table {
 		RowEstimate: t.RowEstimate,
 	}
 
-	// Deep copy columns (Column has no slices, so element copy is sufficient)
+	// Deep copy columns (Column now has EnumValues slice, so we need to copy each)
 	if len(t.Columns) > 0 {
 		cp.Columns = make([]Column, len(t.Columns))
-		copy(cp.Columns, t.Columns)
+		for i, col := range t.Columns {
+			cp.Columns[i] = col
+			if len(col.EnumValues) > 0 {
+				cp.Columns[i].EnumValues = make([]string, len(col.EnumValues))
+				copy(cp.Columns[i].EnumValues, col.EnumValues)
+			}
+		}
 	}
 
 	// Deep copy foreign keys (ForeignKey has no slices, so element copy is sufficient)
 	if len(t.ForeignKeys) > 0 {
 		cp.ForeignKeys = make([]ForeignKey, len(t.ForeignKeys))
 		copy(cp.ForeignKeys, t.ForeignKeys)
+	}
+
+	// Deep copy check constraints
+	if len(t.CheckConstraints) > 0 {
+		cp.CheckConstraints = make([]string, len(t.CheckConstraints))
+		copy(cp.CheckConstraints, t.CheckConstraints)
 	}
 
 	return cp
@@ -272,7 +286,14 @@ func loadTables(ctx context.Context, db *sql.DB) ([]Table, error) {
 		return nil, err
 	}
 
-	columns, err := getColumns(ctx, db)
+	// Load enum types first (non-fatal if fails) - needed for column loading
+	enumTypes, err := getEnumTypes(ctx, db)
+	if err != nil {
+		enumTypes = make(map[string][]string)
+	}
+
+	// Load columns with enum resolution
+	columns, err := getColumnsWithEnums(ctx, db, enumTypes)
 	if err != nil {
 		return nil, err
 	}
@@ -293,13 +314,20 @@ func loadTables(ctx context.Context, db *sql.DB) ([]Table, error) {
 		rowEstimates = make(map[string]int64)
 	}
 
+	// Load check constraints (non-fatal if fails)
+	checkConstraints, err := getCheckConstraints(ctx, db)
+	if err != nil {
+		checkConstraints = make(map[string][]string)
+	}
+
 	tables := make([]Table, 0, len(tableNames))
 	for _, name := range tableNames {
 		table := Table{
-			Name:        name,
-			Columns:     columns[name],
-			ForeignKeys: foreignKeys[name],
-			RowEstimate: rowEstimates[name],
+			Name:             name,
+			Columns:          columns[name],
+			ForeignKeys:      foreignKeys[name],
+			RowEstimate:      rowEstimates[name],
+			CheckConstraints: checkConstraints[name],
 		}
 
 		// Mark primary key columns
@@ -344,14 +372,25 @@ func getTableNames(ctx context.Context, db *sql.DB) ([]string, error) {
 	return names, rows.Err()
 }
 
+// columnWithUDT holds column info plus the user-defined type name for enum resolution
+type columnWithUDT struct {
+	Column
+	UDTName string // User-defined type name (for enums)
+}
+
 func getColumns(ctx context.Context, db *sql.DB) (map[string][]Column, error) {
+	return getColumnsWithEnums(ctx, db, nil)
+}
+
+func getColumnsWithEnums(ctx context.Context, db *sql.DB, enumTypes map[string][]string) (map[string][]Column, error) {
 	query := `
 		SELECT
 			c.table_name,
 			c.column_name,
 			c.data_type,
 			c.is_nullable = 'YES' AS nullable,
-			COALESCE(pgd.description, '') AS comment
+			COALESCE(pgd.description, '') AS comment,
+			c.udt_name
 		FROM information_schema.columns c
 		LEFT JOIN pg_catalog.pg_statio_all_tables st
 			ON st.schemaname = c.table_schema AND st.relname = c.table_name
@@ -368,10 +407,17 @@ func getColumns(ctx context.Context, db *sql.DB) (map[string][]Column, error) {
 
 	columns := make(map[string][]Column)
 	for rows.Next() {
-		var tableName string
+		var tableName, udtName string
 		var col Column
-		if err := rows.Scan(&tableName, &col.Name, &col.Type, &col.Nullable, &col.Comment); err != nil {
+		if err := rows.Scan(&tableName, &col.Name, &col.Type, &col.Nullable, &col.Comment, &udtName); err != nil {
 			return nil, err
+		}
+		// If this is a USER-DEFINED type, check if it's an enum
+		if col.Type == "USER-DEFINED" && enumTypes != nil {
+			if values, ok := enumTypes[udtName]; ok {
+				col.EnumValues = values
+				col.Type = udtName // Use the actual enum type name
+			}
 		}
 		columns[tableName] = append(columns[tableName], col)
 	}
@@ -469,4 +515,59 @@ func getRowEstimates(ctx context.Context, db *sql.DB) (map[string]int64, error) 
 		estimates[name] = count
 	}
 	return estimates, rows.Err()
+}
+
+// getEnumTypes returns a map of enum type name -> list of enum labels.
+// This allows columns with enum types to display their allowed values.
+func getEnumTypes(ctx context.Context, db *sql.DB) (map[string][]string, error) {
+	query := `
+		SELECT t.typname, e.enumlabel
+		FROM pg_type t
+		JOIN pg_enum e ON t.oid = e.enumtypid
+		ORDER BY t.typname, e.enumsortorder`
+
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	enums := make(map[string][]string)
+	for rows.Next() {
+		var typeName, label string
+		if err := rows.Scan(&typeName, &label); err != nil {
+			return nil, err
+		}
+		enums[typeName] = append(enums[typeName], label)
+	}
+	return enums, rows.Err()
+}
+
+// getCheckConstraints returns a map of table name -> list of check constraint expressions.
+// These constraints help the LLM understand valid value ranges.
+func getCheckConstraints(ctx context.Context, db *sql.DB) (map[string][]string, error) {
+	query := `
+		SELECT tc.table_name, cc.check_clause
+		FROM information_schema.table_constraints tc
+		JOIN information_schema.check_constraints cc
+			ON tc.constraint_name = cc.constraint_name
+			AND tc.constraint_schema = cc.constraint_schema
+		WHERE tc.constraint_type = 'CHECK'
+		  AND tc.table_schema = 'public'`
+
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	constraints := make(map[string][]string)
+	for rows.Next() {
+		var tableName, checkClause string
+		if err := rows.Scan(&tableName, &checkClause); err != nil {
+			return nil, err
+		}
+		constraints[tableName] = append(constraints[tableName], checkClause)
+	}
+	return constraints, rows.Err()
 }

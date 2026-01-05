@@ -48,6 +48,10 @@ type Meta struct {
 	HasMore    bool   `json:"has_more,omitempty"`
 	Count      int    `json:"count,omitempty"`
 
+	// PaginationMode indicates which pagination strategy is used.
+	// Values: "keyset" (efficient, ORDER BY-based) or "offset" (fallback for complex queries).
+	PaginationMode string `json:"pagination_mode,omitempty"`
+
 	// Pagination unavailability fields (explains why pagination cannot continue)
 	PaginationDisabled bool   `json:"pagination_disabled,omitempty"`
 	PaginationReason   string `json:"pagination_reason,omitempty"`

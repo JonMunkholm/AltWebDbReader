@@ -435,8 +435,9 @@ func TestSanitizeComment_ControlCharacters(t *testing.T) {
 }
 
 func TestSanitizeComment_Truncation(t *testing.T) {
-	// Create a comment longer than MaxCommentLength
-	longComment := strings.Repeat("a", MaxCommentLength+100)
+	// Create a comment longer than MaxCommentLength using a pattern that won't match
+	// any redaction patterns. Use mixed case with spaces to avoid base64/hex patterns.
+	longComment := strings.Repeat("Test Value ", MaxCommentLength/11+20)
 	result := SanitizeComment(longComment)
 
 	if len(result) > MaxCommentLength {
@@ -997,5 +998,293 @@ func TestToTextFiltered_ThreadSafety(t *testing.T) {
 
 	for i := 0; i < 50; i++ {
 		<-done
+	}
+}
+
+// =============================================================================
+// UUID Redaction Tests
+// =============================================================================
+
+func TestSanitizeComment_UUID(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"User ID: 550e8400-e29b-41d4-a716-446655440000", "User ID: [REDACTED]"},
+		{"Contains 123e4567-e89b-12d3-a456-426614174000 value", "Contains [REDACTED] value"},
+		{"Multiple 550e8400-e29b-41d4-a716-446655440000 and 123e4567-e89b-12d3-a456-426614174000", "Multiple [REDACTED] and [REDACTED]"},
+		{"Just a UUID 00000000-0000-0000-0000-000000000000", "Just a UUID [REDACTED]"},
+		// Case insensitive
+		{"UUID: A550E840-E29B-41D4-A716-446655440000", "UUID: [REDACTED]"},
+	}
+
+	for _, tt := range tests {
+		result := SanitizeComment(tt.input)
+		if result != tt.want {
+			t.Errorf("SanitizeComment(%q) = %q, want %q", tt.input, result, tt.want)
+		}
+	}
+}
+
+func TestSanitizeComment_UUID_OnlyUUID(t *testing.T) {
+	// Comment that is only a UUID should still show redaction marker
+	result := SanitizeComment("550e8400-e29b-41d4-a716-446655440000")
+	if result != "[REDACTED]" {
+		t.Errorf("SanitizeComment(UUID only) = %q, want %q", result, "[REDACTED]")
+	}
+}
+
+// =============================================================================
+// JWT Redaction Tests
+// =============================================================================
+
+func TestSanitizeComment_JWT(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		// JWT in context (not preceded by "token:")
+		{
+			"Use eyJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJhcHAifQ.abc123 for auth",
+			"Use [REDACTED] for auth",
+		},
+		// JWT at start of comment
+		{
+			"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig is the auth header",
+			"[REDACTED] is the auth header",
+		},
+		// Note: "Token: <jwt>" is fully redacted because "token:" matches the secrets pattern
+		// which is correct security behavior - we don't want to expose that a JWT was there
+		{
+			"Token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature",
+			"[REDACTED]",
+		},
+	}
+
+	for _, tt := range tests {
+		result := SanitizeComment(tt.input)
+		if result != tt.want {
+			t.Errorf("SanitizeComment(%q) = %q, want %q", tt.input, result, tt.want)
+		}
+	}
+}
+
+func TestSanitizeComment_JWT_OnlyJWT(t *testing.T) {
+	// Comment that is only a JWT should still show redaction marker
+	jwt := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+	result := SanitizeComment(jwt)
+	if result != "[REDACTED]" {
+		t.Errorf("SanitizeComment(JWT only) = %q, want %q", result, "[REDACTED]")
+	}
+}
+
+// =============================================================================
+// Long Hex and Base64 Redaction Tests
+// =============================================================================
+
+func TestSanitizeComment_LongHex(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		// 32-char hex (MD5 hash length)
+		{"Hash: d41d8cd98f00b204e9800998ecf8427e", "Hash: [REDACTED]"},
+		// 40-char hex (SHA1 length)
+		{"SHA1: da39a3ee5e6b4b0d3255bfef95601890afd80709", "SHA1: [REDACTED]"},
+		// 64-char hex (SHA256 length)
+		{"SHA256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "SHA256: [REDACTED]"},
+		// Multiple long hex strings
+		{"Keys: d41d8cd98f00b204e9800998ecf8427e and abcdef1234567890abcdef1234567890", "Keys: [REDACTED] and [REDACTED]"},
+	}
+
+	for _, tt := range tests {
+		result := SanitizeComment(tt.input)
+		if result != tt.want {
+			t.Errorf("SanitizeComment(%q) = %q, want %q", tt.input, result, tt.want)
+		}
+	}
+}
+
+func TestSanitizeComment_LongHex_NotFalsePositive(t *testing.T) {
+	// Short hex strings should NOT be redacted
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"Color code: ff0000", "Color code: ff0000"},
+		{"Short: abcd1234", "Short: abcd1234"},
+		{"Hex 12345678 value", "Hex 12345678 value"},
+	}
+
+	for _, tt := range tests {
+		result := SanitizeComment(tt.input)
+		if result != tt.want {
+			t.Errorf("SanitizeComment(%q) = %q, want %q (false positive)", tt.input, result, tt.want)
+		}
+	}
+}
+
+func TestSanitizeComment_LongBase64(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		// 40+ char base64 with non-secret prefix
+		{"Encoded: dGhpcyBpcyBhIHZlcnkgbG9uZyBiYXNlNjQgc3RyaW5n", "Encoded: [REDACTED]"},
+		// Base64 with padding (using non-secret prefix)
+		{"Value is YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoxMjM0NTY3OA== here", "Value is [REDACTED] here"},
+		// Note: "Secret:" matches the secret pattern and redacts the entire value
+		// which is correct security behavior
+		{"Secret: YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoxMjM0NTY3OA==", "[REDACTED]"},
+	}
+
+	for _, tt := range tests {
+		result := SanitizeComment(tt.input)
+		if result != tt.want {
+			t.Errorf("SanitizeComment(%q) = %q, want %q", tt.input, result, tt.want)
+		}
+	}
+}
+
+// =============================================================================
+// Enum Rendering Tests
+// =============================================================================
+
+func TestToTextFiltered_EnumValues(t *testing.T) {
+	cache := NewCache()
+	cache.mu.Lock()
+	cache.Tables = []Table{
+		{
+			Name: "orders",
+			Columns: []Column{
+				{Name: "id", Type: "int", IsPK: true},
+				{Name: "status", Type: "order_status", EnumValues: []string{"pending", "active", "closed"}},
+				{Name: "priority", Type: "priority_level", EnumValues: []string{"low", "medium", "high"}},
+			},
+		},
+	}
+	cache.mu.Unlock()
+
+	opts := FilterOptions{}
+	result := cache.ToTextFiltered(opts)
+
+	// Should include enum values
+	if !strings.Contains(result, "(enum: pending, active, closed)") {
+		t.Errorf("ToTextFiltered should include enum values for status, got: %s", result)
+	}
+	if !strings.Contains(result, "(enum: low, medium, high)") {
+		t.Errorf("ToTextFiltered should include enum values for priority, got: %s", result)
+	}
+}
+
+func TestToTextFiltered_EnumWithOtherAttributes(t *testing.T) {
+	cache := NewCache()
+	cache.mu.Lock()
+	cache.Tables = []Table{
+		{
+			Name: "users",
+			Columns: []Column{
+				{Name: "role", Type: "user_role", EnumValues: []string{"admin", "user", "guest"}, Nullable: false},
+			},
+		},
+	}
+	cache.mu.Unlock()
+
+	opts := FilterOptions{}
+	result := cache.ToTextFiltered(opts)
+
+	// Should include both enum values and NOT NULL
+	if !strings.Contains(result, "(enum: admin, user, guest)") {
+		t.Errorf("ToTextFiltered should include enum values, got: %s", result)
+	}
+	if !strings.Contains(result, "NOT NULL") {
+		t.Errorf("ToTextFiltered should include NOT NULL, got: %s", result)
+	}
+}
+
+// =============================================================================
+// Check Constraint Rendering Tests
+// =============================================================================
+
+func TestToTextFiltered_CheckConstraints(t *testing.T) {
+	cache := NewCache()
+	cache.mu.Lock()
+	cache.Tables = []Table{
+		{
+			Name: "products",
+			Columns: []Column{
+				{Name: "id", Type: "int", IsPK: true},
+				{Name: "price", Type: "decimal"},
+				{Name: "quantity", Type: "int"},
+			},
+			CheckConstraints: []string{"(price > 0)", "(quantity >= 0)"},
+		},
+	}
+	cache.mu.Unlock()
+
+	opts := FilterOptions{}
+	result := cache.ToTextFiltered(opts)
+
+	// Should include CHECK CONSTRAINTS section
+	if !strings.Contains(result, "CHECK CONSTRAINTS:") {
+		t.Errorf("ToTextFiltered should include CHECK CONSTRAINTS header, got: %s", result)
+	}
+	if !strings.Contains(result, "(price > 0)") {
+		t.Errorf("ToTextFiltered should include price constraint, got: %s", result)
+	}
+	if !strings.Contains(result, "(quantity >= 0)") {
+		t.Errorf("ToTextFiltered should include quantity constraint, got: %s", result)
+	}
+}
+
+func TestToTextFiltered_NoCheckConstraints(t *testing.T) {
+	cache := NewCache()
+	cache.mu.Lock()
+	cache.Tables = []Table{
+		{
+			Name:    "users",
+			Columns: []Column{{Name: "id", Type: "int"}},
+			// No check constraints
+		},
+	}
+	cache.mu.Unlock()
+
+	opts := FilterOptions{}
+	result := cache.ToTextFiltered(opts)
+
+	// Should NOT include CHECK CONSTRAINTS section
+	if strings.Contains(result, "CHECK CONSTRAINTS") {
+		t.Errorf("ToTextFiltered should not include CHECK CONSTRAINTS when none exist, got: %s", result)
+	}
+}
+
+func TestToTextFiltered_EnumAndCheckConstraints(t *testing.T) {
+	cache := NewCache()
+	cache.mu.Lock()
+	cache.Tables = []Table{
+		{
+			Name: "orders",
+			Columns: []Column{
+				{Name: "id", Type: "int", IsPK: true},
+				{Name: "status", Type: "order_status", EnumValues: []string{"pending", "shipped", "delivered"}},
+				{Name: "total", Type: "decimal"},
+			},
+			CheckConstraints: []string{"(total >= 0)"},
+		},
+	}
+	cache.mu.Unlock()
+
+	opts := FilterOptions{}
+	result := cache.ToTextFiltered(opts)
+
+	// Should include both enum values and check constraints
+	if !strings.Contains(result, "(enum: pending, shipped, delivered)") {
+		t.Errorf("ToTextFiltered should include enum values, got: %s", result)
+	}
+	if !strings.Contains(result, "CHECK CONSTRAINTS:") {
+		t.Errorf("ToTextFiltered should include CHECK CONSTRAINTS, got: %s", result)
+	}
+	if !strings.Contains(result, "(total >= 0)") {
+		t.Errorf("ToTextFiltered should include total constraint, got: %s", result)
 	}
 }

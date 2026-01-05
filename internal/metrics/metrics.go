@@ -20,6 +20,8 @@
 package metrics
 
 import (
+	"database/sql"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
@@ -100,16 +102,25 @@ var (
 		},
 		[]string{"status"},
 	)
+)
 
-	// ActiveConnections tracks the number of active database connections.
-	// This is a gauge since the value can go up or down.
-	ActiveConnections = promauto.NewGauge(
+// RegisterDBMetrics registers database connection metrics.
+// This must be called after database initialization to provide
+// real-time connection pool statistics via GaugeFunc.
+//
+// The db_connections_active metric reads from db.Stats().InUse,
+// providing an accurate count of connections currently in use.
+func RegisterDBMetrics(db *sql.DB) {
+	prometheus.MustRegister(prometheus.NewGaugeFunc(
 		prometheus.GaugeOpts{
 			Name: "db_connections_active",
 			Help: "Number of active database connections",
 		},
-	)
-)
+		func() float64 {
+			return float64(db.Stats().InUse)
+		},
+	))
+}
 
 // Status label constants for consistency.
 const (

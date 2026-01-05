@@ -78,7 +78,7 @@ func (h *Handler) GenerateSQL(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate the generated SQL
-	if _, err := query.Validate(resp.SQL); err != nil {
+	if _, err := query.ValidateWithOptions(resp.SQL, h.cfg.Query.ValidationOptions()); err != nil {
 		response.Write(w, http.StatusBadRequest, response.Err(response.CodeValidationError, "LLM generated invalid query: "+err.Error()))
 		return
 	}

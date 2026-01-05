@@ -459,15 +459,23 @@ func TestLoad_LLMSchemaDefaults(t *testing.T) {
 		t.Fatalf("Load() error = %v", err)
 	}
 
-	// Secure defaults: comments and row counts disabled
+	// Secure defaults: comments and row counts disabled, system tables excluded
 	if cfg.LLMSchema.IncludeComments != false {
 		t.Errorf("LLMSchema.IncludeComments = %v, want false (secure default)", cfg.LLMSchema.IncludeComments)
 	}
 	if cfg.LLMSchema.IncludeRowCounts != false {
 		t.Errorf("LLMSchema.IncludeRowCounts = %v, want false (secure default)", cfg.LLMSchema.IncludeRowCounts)
 	}
-	if cfg.LLMSchema.ExcludeTables != nil {
-		t.Errorf("LLMSchema.ExcludeTables = %v, want nil", cfg.LLMSchema.ExcludeTables)
+	// Secure default: exclude PostgreSQL system tables from LLM context
+	expectedExcludes := []string{"pg_*", "_*"}
+	if len(cfg.LLMSchema.ExcludeTables) != len(expectedExcludes) {
+		t.Errorf("LLMSchema.ExcludeTables = %v, want %v (secure default)", cfg.LLMSchema.ExcludeTables, expectedExcludes)
+	} else {
+		for i, pattern := range expectedExcludes {
+			if cfg.LLMSchema.ExcludeTables[i] != pattern {
+				t.Errorf("LLMSchema.ExcludeTables[%d] = %q, want %q", i, cfg.LLMSchema.ExcludeTables[i], pattern)
+			}
+		}
 	}
 }
 

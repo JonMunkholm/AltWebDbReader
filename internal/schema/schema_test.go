@@ -617,7 +617,19 @@ func expectTableNamesQuery(mock sqlmock.Sqlmock, names []string) {
 		WillReturnRows(rows)
 }
 
-// expectColumnsQuery sets up mock for getColumns
+// expectEnumTypesQuery sets up mock for getEnumTypes
+func expectEnumTypesQuery(mock sqlmock.Sqlmock, enums []struct {
+	TypeName string
+	Label    string
+}) {
+	rows := sqlmock.NewRows([]string{"typname", "enumlabel"})
+	for _, e := range enums {
+		rows.AddRow(e.TypeName, e.Label)
+	}
+	mock.ExpectQuery("SELECT t.typname, e.enumlabel").WillReturnRows(rows)
+}
+
+// expectColumnsQuery sets up mock for getColumnsWithEnums
 func expectColumnsQuery(mock sqlmock.Sqlmock, columns []struct {
 	TableName string
 	ColName   string
@@ -625,9 +637,9 @@ func expectColumnsQuery(mock sqlmock.Sqlmock, columns []struct {
 	Nullable  bool
 	Comment   string
 }) {
-	rows := sqlmock.NewRows([]string{"table_name", "column_name", "data_type", "nullable", "comment"})
+	rows := sqlmock.NewRows([]string{"table_name", "column_name", "data_type", "nullable", "comment", "udt_name"})
 	for _, c := range columns {
-		rows.AddRow(c.TableName, c.ColName, c.DataType, c.Nullable, c.Comment)
+		rows.AddRow(c.TableName, c.ColName, c.DataType, c.Nullable, c.Comment, c.DataType)
 	}
 	mock.ExpectQuery("SELECT").WillReturnRows(rows)
 }
@@ -670,12 +682,27 @@ func expectRowEstimatesQuery(mock sqlmock.Sqlmock, estimates []struct {
 	mock.ExpectQuery("SELECT relname, reltuples").WillReturnRows(rows)
 }
 
+// expectCheckConstraintsQuery sets up mock for getCheckConstraints
+func expectCheckConstraintsQuery(mock sqlmock.Sqlmock, constraints []struct {
+	TableName   string
+	CheckClause string
+}) {
+	rows := sqlmock.NewRows([]string{"table_name", "check_clause"})
+	for _, c := range constraints {
+		rows.AddRow(c.TableName, c.CheckClause)
+	}
+	mock.ExpectQuery("SELECT tc.table_name, cc.check_clause").WillReturnRows(rows)
+}
+
 func TestCache_Load_Success(t *testing.T) {
 	db, mock, cleanup := setupMockDB(t)
 	defer cleanup()
 
 	// Setup expectations for a complete schema load
+	// Order: tableNames -> enumTypes -> columns -> primaryKeys -> foreignKeys -> rowEstimates -> checkConstraints
 	expectTableNamesQuery(mock, []string{"users", "orders"})
+
+	expectEnumTypesQuery(mock, nil)
 
 	expectColumnsQuery(mock, []struct {
 		TableName string
@@ -716,6 +743,8 @@ func TestCache_Load_Success(t *testing.T) {
 		{"users", 1000},
 		{"orders", 5000},
 	})
+
+	expectCheckConstraintsQuery(mock, nil)
 
 	cache := NewCache()
 	err := cache.Load(context.Background(), db)
@@ -789,10 +818,12 @@ func TestCache_Load_EmptySchema(t *testing.T) {
 
 	// Empty database - no tables
 	expectTableNamesQuery(mock, []string{})
+	expectEnumTypesQuery(mock, nil)
 	expectColumnsQuery(mock, nil)
 	expectPrimaryKeysQuery(mock, nil)
 	expectForeignKeysQuery(mock, nil)
 	expectRowEstimatesQuery(mock, nil)
+	expectCheckConstraintsQuery(mock, nil)
 
 	cache := NewCache()
 	err := cache.Load(context.Background(), db)
@@ -838,6 +869,7 @@ func TestCache_Load_ColumnsQueryError(t *testing.T) {
 	defer cleanup()
 
 	expectTableNamesQuery(mock, []string{"users"})
+	expectEnumTypesQuery(mock, nil)
 
 	expectedErr := errors.New("columns query failed")
 	mock.ExpectQuery("SELECT").WillReturnError(expectedErr)
@@ -859,6 +891,7 @@ func TestCache_Load_PrimaryKeysQueryError(t *testing.T) {
 	defer cleanup()
 
 	expectTableNamesQuery(mock, []string{"users"})
+	expectEnumTypesQuery(mock, nil)
 	expectColumnsQuery(mock, []struct {
 		TableName string
 		ColName   string
@@ -889,6 +922,7 @@ func TestCache_Load_ForeignKeysQueryError(t *testing.T) {
 	defer cleanup()
 
 	expectTableNamesQuery(mock, []string{"users"})
+	expectEnumTypesQuery(mock, nil)
 	expectColumnsQuery(mock, []struct {
 		TableName string
 		ColName   string
@@ -925,6 +959,7 @@ func TestCache_Load_RowEstimatesQueryError_NonFatal(t *testing.T) {
 	defer cleanup()
 
 	expectTableNamesQuery(mock, []string{"users"})
+	expectEnumTypesQuery(mock, nil)
 	expectColumnsQuery(mock, []struct {
 		TableName string
 		ColName   string
@@ -945,6 +980,8 @@ func TestCache_Load_RowEstimatesQueryError_NonFatal(t *testing.T) {
 	// Row estimates error should be non-fatal
 	mock.ExpectQuery("SELECT relname, reltuples").
 		WillReturnError(errors.New("permission denied"))
+
+	expectCheckConstraintsQuery(mock, nil)
 
 	cache := NewCache()
 	err := cache.Load(context.Background(), db)
@@ -974,6 +1011,7 @@ func TestCache_Load_NegativeRowEstimate(t *testing.T) {
 	defer cleanup()
 
 	expectTableNamesQuery(mock, []string{"users"})
+	expectEnumTypesQuery(mock, nil)
 	expectColumnsQuery(mock, []struct {
 		TableName string
 		ColName   string
@@ -995,6 +1033,8 @@ func TestCache_Load_NegativeRowEstimate(t *testing.T) {
 	rows := sqlmock.NewRows([]string{"relname", "reltuples"}).
 		AddRow("users", int64(-1))
 	mock.ExpectQuery("SELECT relname, reltuples").WillReturnRows(rows)
+
+	expectCheckConstraintsQuery(mock, nil)
 
 	cache := NewCache()
 	err := cache.Load(context.Background(), db)
@@ -1037,10 +1077,11 @@ func TestCache_Load_ColumnsScanError(t *testing.T) {
 	defer cleanup()
 
 	expectTableNamesQuery(mock, []string{"users"})
+	expectEnumTypesQuery(mock, nil)
 
 	// Return wrong type to cause scan error
-	rows := sqlmock.NewRows([]string{"table_name", "column_name", "data_type", "nullable", "comment"}).
-		AddRow("users", "id", "integer", "not_a_bool", "") // nullable should be bool
+	rows := sqlmock.NewRows([]string{"table_name", "column_name", "data_type", "nullable", "comment", "udt_name"}).
+		AddRow("users", "id", "integer", "not_a_bool", "", "integer") // nullable should be bool
 	mock.ExpectQuery("SELECT").WillReturnRows(rows)
 
 	cache := NewCache()
@@ -1056,6 +1097,7 @@ func TestCache_Load_PrimaryKeysScanError(t *testing.T) {
 	defer cleanup()
 
 	expectTableNamesQuery(mock, []string{"users"})
+	expectEnumTypesQuery(mock, nil)
 	expectColumnsQuery(mock, []struct {
 		TableName string
 		ColName   string
@@ -1084,6 +1126,7 @@ func TestCache_Load_ForeignKeysScanError(t *testing.T) {
 	defer cleanup()
 
 	expectTableNamesQuery(mock, []string{"users"})
+	expectEnumTypesQuery(mock, nil)
 	expectColumnsQuery(mock, []struct {
 		TableName string
 		ColName   string
@@ -1113,6 +1156,7 @@ func TestCache_Load_RowEstimatesScanError(t *testing.T) {
 	defer cleanup()
 
 	expectTableNamesQuery(mock, []string{"users"})
+	expectEnumTypesQuery(mock, nil)
 	expectColumnsQuery(mock, []struct {
 		TableName string
 		ColName   string
@@ -1129,6 +1173,8 @@ func TestCache_Load_RowEstimatesScanError(t *testing.T) {
 	rows := sqlmock.NewRows([]string{"relname", "reltuples"}).
 		AddRow("users", "not_a_number")
 	mock.ExpectQuery("SELECT relname, reltuples").WillReturnRows(rows)
+
+	expectCheckConstraintsQuery(mock, nil)
 
 	cache := NewCache()
 	err := cache.Load(context.Background(), db)
@@ -1163,6 +1209,7 @@ func TestCache_Load_MultiplePrimaryKeyColumns(t *testing.T) {
 
 	// Composite primary key scenario
 	expectTableNamesQuery(mock, []string{"order_items"})
+	expectEnumTypesQuery(mock, nil)
 	expectColumnsQuery(mock, []struct {
 		TableName string
 		ColName   string
@@ -1183,6 +1230,7 @@ func TestCache_Load_MultiplePrimaryKeyColumns(t *testing.T) {
 	})
 	expectForeignKeysQuery(mock, nil)
 	expectRowEstimatesQuery(mock, nil)
+	expectCheckConstraintsQuery(mock, nil)
 
 	cache := NewCache()
 	err := cache.Load(context.Background(), db)
@@ -1217,6 +1265,7 @@ func TestCache_Load_MultipleForeignKeys(t *testing.T) {
 	defer cleanup()
 
 	expectTableNamesQuery(mock, []string{"transfers"})
+	expectEnumTypesQuery(mock, nil)
 	expectColumnsQuery(mock, []struct {
 		TableName string
 		ColName   string
@@ -1244,6 +1293,7 @@ func TestCache_Load_MultipleForeignKeys(t *testing.T) {
 		{"transfers", "to_account", "accounts", "id"},
 	})
 	expectRowEstimatesQuery(mock, nil)
+	expectCheckConstraintsQuery(mock, nil)
 
 	cache := NewCache()
 	err := cache.Load(context.Background(), db)
@@ -1276,6 +1326,7 @@ func TestCache_Load_UpdatesExistingCache(t *testing.T) {
 
 	// Load new schema
 	expectTableNamesQuery(mock, []string{"new_table"})
+	expectEnumTypesQuery(mock, nil)
 	expectColumnsQuery(mock, []struct {
 		TableName string
 		ColName   string
@@ -1288,6 +1339,7 @@ func TestCache_Load_UpdatesExistingCache(t *testing.T) {
 	expectPrimaryKeysQuery(mock, nil)
 	expectForeignKeysQuery(mock, nil)
 	expectRowEstimatesQuery(mock, nil)
+	expectCheckConstraintsQuery(mock, nil)
 
 	beforeLoad := time.Now()
 	err := cache.Load(context.Background(), db)
@@ -1321,6 +1373,7 @@ func TestCache_Load_ColumnComments(t *testing.T) {
 	defer cleanup()
 
 	expectTableNamesQuery(mock, []string{"users"})
+	expectEnumTypesQuery(mock, nil)
 	expectColumnsQuery(mock, []struct {
 		TableName string
 		ColName   string
@@ -1334,6 +1387,7 @@ func TestCache_Load_ColumnComments(t *testing.T) {
 	expectPrimaryKeysQuery(mock, nil)
 	expectForeignKeysQuery(mock, nil)
 	expectRowEstimatesQuery(mock, nil)
+	expectCheckConstraintsQuery(mock, nil)
 
 	cache := NewCache()
 	err := cache.Load(context.Background(), db)
@@ -1365,10 +1419,12 @@ func TestCache_Load_TableWithNoColumns(t *testing.T) {
 
 	// Table exists but has no columns (edge case)
 	expectTableNamesQuery(mock, []string{"empty_table"})
+	expectEnumTypesQuery(mock, nil)
 	expectColumnsQuery(mock, nil)
 	expectPrimaryKeysQuery(mock, nil)
 	expectForeignKeysQuery(mock, nil)
 	expectRowEstimatesQuery(mock, nil)
+	expectCheckConstraintsQuery(mock, nil)
 
 	cache := NewCache()
 	err := cache.Load(context.Background(), db)
@@ -1494,6 +1550,7 @@ func TestCache_Load_RowEstimatesRowsError(t *testing.T) {
 	defer cleanup()
 
 	expectTableNamesQuery(mock, []string{"users"})
+	expectEnumTypesQuery(mock, nil)
 	expectColumnsQuery(mock, []struct {
 		TableName string
 		ColName   string
@@ -1510,6 +1567,8 @@ func TestCache_Load_RowEstimatesRowsError(t *testing.T) {
 		AddRow("users", int64(100)).
 		RowError(0, errors.New("estimate row error"))
 	mock.ExpectQuery("SELECT relname, reltuples").WillReturnRows(rows)
+
+	expectCheckConstraintsQuery(mock, nil)
 
 	cache := NewCache()
 	err := cache.Load(context.Background(), db)

@@ -1844,3 +1844,247 @@ func TestSecureCompare(t *testing.T) {
 		})
 	}
 }
+
+// =============================================================================
+// CORS Validation Tests
+// =============================================================================
+
+func TestValidateCORSConfig_ValidConfigs(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  CORSConfig
+	}{
+		{
+			name: "disabled CORS is always valid",
+			cfg: CORSConfig{
+				Enabled:     false,
+				Origins:     []string{"*"},
+				Credentials: true, // Would be invalid if enabled
+			},
+		},
+		{
+			name: "wildcard without credentials",
+			cfg: CORSConfig{
+				Enabled:     true,
+				Origins:     []string{"*"},
+				Credentials: false,
+			},
+		},
+		{
+			name: "specific origins with credentials",
+			cfg: CORSConfig{
+				Enabled:     true,
+				Origins:     []string{"https://example.com", "https://app.example.com"},
+				Credentials: true,
+			},
+		},
+		{
+			name: "specific origins without credentials",
+			cfg: CORSConfig{
+				Enabled:     true,
+				Origins:     []string{"https://example.com"},
+				Credentials: false,
+			},
+		},
+		{
+			name: "empty origins with credentials",
+			cfg: CORSConfig{
+				Enabled:     true,
+				Origins:     []string{},
+				Credentials: true,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := ValidateCORSConfig(tt.cfg); err != nil {
+				t.Errorf("ValidateCORSConfig() returned unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateCORSConfig_CredentialsWithWildcard(t *testing.T) {
+	cfg := CORSConfig{
+		Enabled:     true,
+		Origins:     []string{"*"},
+		Credentials: true,
+	}
+
+	err := ValidateCORSConfig(cfg)
+
+	if err == nil {
+		t.Error("ValidateCORSConfig() should return error for credentials with wildcard")
+	}
+
+	if err != ErrCORSCredentialsWithWildcard {
+		t.Errorf("ValidateCORSConfig() error = %v, want %v", err, ErrCORSCredentialsWithWildcard)
+	}
+}
+
+func TestValidateCORSConfig_WildcardAmongSpecificOrigins(t *testing.T) {
+	// Even if wildcard is mixed with specific origins, it should still fail
+	cfg := CORSConfig{
+		Enabled:     true,
+		Origins:     []string{"https://example.com", "*", "https://other.com"},
+		Credentials: true,
+	}
+
+	err := ValidateCORSConfig(cfg)
+
+	if err == nil {
+		t.Error("ValidateCORSConfig() should return error when wildcard is among origins with credentials")
+	}
+}
+
+func TestCORSValidation_StrictModeFailsStartup(t *testing.T) {
+	h := &fullMockHandlers{}
+
+	// Invalid config: credentials + wildcard with strict mode
+	cfg := Config{
+		Security: SecurityConfig{CSRFEnabled: false},
+		CORS: CORSConfig{
+			Enabled:     true,
+			Origins:     []string{"*"},
+			Credentials: true,
+			Strict:      true, // Should cause panic
+		},
+	}
+
+	// Should panic with strict mode
+	defer func() {
+		if r := recover(); r == nil {
+			t.Error("New() should panic with strict mode and invalid CORS config")
+		} else {
+			panicMsg, ok := r.(string)
+			if !ok {
+				t.Errorf("panic value should be string, got %T", r)
+			}
+			if !strings.Contains(panicMsg, "CORS") {
+				t.Errorf("panic message should mention CORS, got %q", panicMsg)
+			}
+		}
+	}()
+
+	New(h, cfg)
+}
+
+func TestCORSValidation_NonStrictModeAllowsStartup(t *testing.T) {
+	h := &fullMockHandlers{}
+
+	// Invalid config: credentials + wildcard but NOT strict mode
+	cfg := Config{
+		Security: SecurityConfig{CSRFEnabled: false},
+		CORS: CORSConfig{
+			Enabled:     true,
+			Origins:     []string{"*"},
+			Credentials: true,
+			Strict:      false, // Should only warn, not panic
+		},
+	}
+
+	// Should NOT panic - just logs a warning
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("New() should not panic without strict mode, got panic: %v", r)
+		}
+	}()
+
+	router := New(h, cfg)
+	if router == nil {
+		t.Error("New() should return a valid router even with invalid CORS config (non-strict)")
+	}
+}
+
+func TestCORSValidation_ValidConfigWithStrictMode(t *testing.T) {
+	h := &fullMockHandlers{}
+
+	// Valid config: credentials with specific origins, strict mode enabled
+	cfg := Config{
+		Security: SecurityConfig{CSRFEnabled: false},
+		CORS: CORSConfig{
+			Enabled:     true,
+			Origins:     []string{"https://example.com"},
+			Credentials: true,
+			Strict:      true, // Strict mode but config is valid
+		},
+	}
+
+	// Should NOT panic - config is valid
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("New() should not panic with valid CORS config, got panic: %v", r)
+		}
+	}()
+
+	router := New(h, cfg)
+	if router == nil {
+		t.Error("New() should return a valid router with valid CORS config")
+	}
+}
+
+func TestCORSConfigFromEnv_StrictMode(t *testing.T) {
+	// Save and restore env
+	envKeys := []string{"CORS_ENABLED", "CORS_ORIGINS", "CORS_CREDENTIALS", "CORS_STRICT"}
+	oldValues := make(map[string]string)
+	for _, key := range envKeys {
+		oldValues[key] = getEnvOrEmpty(key)
+	}
+	t.Cleanup(func() {
+		for _, key := range envKeys {
+			setEnvOrUnset(key, oldValues[key])
+		}
+	})
+
+	tests := []struct {
+		name       string
+		envs       map[string]string
+		wantStrict bool
+	}{
+		{
+			name:       "strict mode defaults to false",
+			envs:       map[string]string{},
+			wantStrict: false,
+		},
+		{
+			name:       "strict mode enabled",
+			envs:       map[string]string{"CORS_STRICT": "true"},
+			wantStrict: true,
+		},
+		{
+			name:       "strict mode disabled explicitly",
+			envs:       map[string]string{"CORS_STRICT": "false"},
+			wantStrict: false,
+		},
+		{
+			name:       "strict mode with 1",
+			envs:       map[string]string{"CORS_STRICT": "1"},
+			wantStrict: true,
+		},
+		{
+			name:       "strict mode with yes",
+			envs:       map[string]string{"CORS_STRICT": "yes"},
+			wantStrict: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Clear all env vars
+			for _, key := range envKeys {
+				os.Unsetenv(key)
+			}
+			// Set test-specific env vars
+			for k, v := range tt.envs {
+				os.Setenv(k, v)
+			}
+
+			cfg := CORSConfigFromEnv()
+
+			if cfg.Strict != tt.wantStrict {
+				t.Errorf("Strict = %v, want %v", cfg.Strict, tt.wantStrict)
+			}
+		})
+	}
+}
