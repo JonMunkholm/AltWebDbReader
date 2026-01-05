@@ -63,7 +63,6 @@ func (h *Handler) Query(w http.ResponseWriter, r *http.Request) {
 	// Inject WHERE clause for cursor pagination
 	execQuery := validatedQuery
 	var cursorArgs []any
-	var cursorDisabled bool
 	var cursorDisabledReason string
 	if cursorData != nil {
 		var cursorErr error
@@ -71,7 +70,6 @@ func (h *Handler) Query(w http.ResponseWriter, r *http.Request) {
 		if cursorErr == cursor.ErrAllNullValues {
 			// All cursor values are NULL - cannot paginate further
 			// Continue with original query but disable pagination
-			cursorDisabled = true
 			cursorDisabledReason = "cursor contains only NULL values; pagination not possible for this result set"
 			cursorData = nil // Don't use cursor for this request
 			slog.Warn("cursor pagination disabled: all column values are NULL")
@@ -135,7 +133,6 @@ func (h *Handler) Query(w http.ResponseWriter, r *http.Request) {
 					"duplicate_columns", duplicates,
 					"hint", "use column aliases (e.g., SELECT a.id AS a_id, b.id AS b_id)")
 				orderBy = nil // Disable cursor creation
-				cursorDisabled = true
 				cursorDisabledReason = "duplicate column names prevent cursor creation; use column aliases (e.g., SELECT a.id AS a_id, b.id AS b_id)"
 			} else {
 				lastRow = rowMap
@@ -172,9 +169,15 @@ func (h *Handler) Query(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Inform client when pagination is unavailable despite more data existing
-	if hasMore && cursorDisabled {
+	if hasMore && meta.NextCursor == "" {
 		meta.PaginationDisabled = true
-		meta.PaginationReason = cursorDisabledReason
+		if cursorDisabledReason != "" {
+			meta.PaginationReason = cursorDisabledReason
+		} else if orderBy == nil {
+			meta.PaginationReason = "cursor pagination requires ORDER BY clause; add ORDER BY to enable pagination"
+		} else {
+			meta.PaginationReason = "unable to create cursor for next page"
+		}
 	}
 
 	response.Write(w, http.StatusOK, response.OKWithMeta(data, meta))

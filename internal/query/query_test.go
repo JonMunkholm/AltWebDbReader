@@ -271,7 +271,37 @@ func TestValidate_EdgeCases(t *testing.T) {
 		{
 			name:       "string literal containing DELETE (should pass - in quotes)",
 			input:      "SELECT 'DELETE FROM users' AS query_text",
-			shouldPass: false, // Our regex catches this - acceptable false positive
+			shouldPass: true, // String-literal-aware parsing correctly ignores keywords in quotes
+		},
+		{
+			name:       "double-quoted identifier containing DROP",
+			input:      `SELECT * FROM "drop_table" WHERE id = 1`,
+			shouldPass: true, // DROP is part of identifier, not a keyword
+		},
+		{
+			name:       "dollar-quoted string containing INSERT",
+			input:      "SELECT $$INSERT INTO users$$ AS template",
+			shouldPass: true, // INSERT is inside dollar-quoted string
+		},
+		{
+			name:       "comment containing DELETE",
+			input:      "SELECT * FROM users -- DELETE this comment",
+			shouldPass: true, // DELETE is in a line comment
+		},
+		{
+			name:       "block comment containing TRUNCATE",
+			input:      "SELECT /* TRUNCATE TABLE */ * FROM users",
+			shouldPass: true, // TRUNCATE is in a block comment
+		},
+		{
+			name:       "actual DELETE statement still rejected",
+			input:      "DELETE FROM users WHERE id = 1",
+			shouldPass: false, // Real DELETE must still be rejected
+		},
+		{
+			name:       "CTE with DELETE in WITH clause",
+			input:      "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
+			shouldPass: false, // DELETE is outside string literals
 		},
 	}
 

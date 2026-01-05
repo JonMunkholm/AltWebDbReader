@@ -307,6 +307,176 @@ func findDollarTagEnd(runes []rune, i int) int {
 	return i
 }
 
+// containsDangerousKeyword checks if the query contains dangerous SQL keywords
+// (INSERT, UPDATE, DELETE, etc.) outside of string literals and comments.
+// This prevents false positives on queries like: WHERE status = 'delete'
+func containsDangerousKeyword(query string) bool {
+	runes := []rune(query)
+	n := len(runes)
+
+	inSingleQuote := false
+	inDoubleQuote := false
+	inDollarQuote := false
+	dollarTag := ""
+	inLineComment := false
+	inBlockComment := false
+	blockCommentDepth := 0
+
+	// Buffer for collecting potential keywords
+	var wordBuffer []rune
+
+	isWordChar := func(ch rune) bool {
+		return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+	}
+
+	checkWord := func() bool {
+		if len(wordBuffer) == 0 {
+			return false
+		}
+		word := strings.ToUpper(string(wordBuffer))
+		wordBuffer = wordBuffer[:0]
+		switch word {
+		case "INSERT", "UPDATE", "DELETE", "DROP", "TRUNCATE", "ALTER", "CREATE", "GRANT", "REVOKE", "COPY", "EXECUTE":
+			return true
+		}
+		return false
+	}
+
+	for i := 0; i < n; i++ {
+		ch := runes[i]
+
+		// Handle line comments
+		if inLineComment {
+			if ch == '\n' {
+				inLineComment = false
+			}
+			continue
+		}
+
+		// Handle block comments (with nesting)
+		if inBlockComment {
+			if i+1 < n && ch == '*' && runes[i+1] == '/' {
+				blockCommentDepth--
+				if blockCommentDepth == 0 {
+					inBlockComment = false
+				}
+				i++
+			} else if i+1 < n && ch == '/' && runes[i+1] == '*' {
+				blockCommentDepth++
+				i++
+			}
+			continue
+		}
+
+		// Handle dollar-quoted strings
+		if inDollarQuote {
+			if ch == '$' {
+				tagEnd := findDollarTagEnd(runes, i)
+				if tagEnd > i {
+					foundTag := string(runes[i : tagEnd+1])
+					if foundTag == dollarTag {
+						inDollarQuote = false
+						dollarTag = ""
+						i = tagEnd
+					}
+				}
+			}
+			continue
+		}
+
+		// Handle single-quoted strings
+		if inSingleQuote {
+			if ch == '\'' {
+				if i+1 < n && runes[i+1] == '\'' {
+					i++ // Skip escaped quote
+				} else {
+					inSingleQuote = false
+				}
+			}
+			continue
+		}
+
+		// Handle double-quoted identifiers
+		if inDoubleQuote {
+			if ch == '"' {
+				if i+1 < n && runes[i+1] == '"' {
+					i++ // Skip escaped quote
+				} else {
+					inDoubleQuote = false
+				}
+			}
+			continue
+		}
+
+		// Not in any quote or comment - look for special sequences
+
+		// Check for line comment start
+		if ch == '-' && i+1 < n && runes[i+1] == '-' {
+			if checkWord() {
+				return true
+			}
+			inLineComment = true
+			i++
+			continue
+		}
+
+		// Check for block comment start
+		if ch == '/' && i+1 < n && runes[i+1] == '*' {
+			if checkWord() {
+				return true
+			}
+			inBlockComment = true
+			blockCommentDepth = 1
+			i++
+			continue
+		}
+
+		// Check for dollar-quoted string start
+		if ch == '$' {
+			if checkWord() {
+				return true
+			}
+			tagEnd := findDollarTagEnd(runes, i)
+			if tagEnd > i {
+				dollarTag = string(runes[i : tagEnd+1])
+				inDollarQuote = true
+				i = tagEnd
+				continue
+			}
+		}
+
+		// Check for single-quoted string start
+		if ch == '\'' {
+			if checkWord() {
+				return true
+			}
+			inSingleQuote = true
+			continue
+		}
+
+		// Check for double-quoted identifier start
+		if ch == '"' {
+			if checkWord() {
+				return true
+			}
+			inDoubleQuote = true
+			continue
+		}
+
+		// Collect word characters
+		if isWordChar(ch) {
+			wordBuffer = append(wordBuffer, ch)
+		} else {
+			if checkWord() {
+				return true
+			}
+		}
+	}
+
+	// Check final word
+	return checkWord()
+}
+
 // Validate checks that a raw SQL string is a valid SELECT or CTE query.
 // It returns the trimmed query on success, or an error describing the problem.
 //
@@ -348,7 +518,8 @@ func Validate(raw string) (string, error) {
 
 	// Secondary defense: reject queries with dangerous keywords anywhere
 	// This catches CTE attacks like: WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d
-	if dangerousKeywords.MatchString(query) {
+	// Check only outside string literals to avoid false positives on values like 'drop'
+	if containsDangerousKeyword(query) {
 		return "", ErrDangerousKeyword
 	}
 
